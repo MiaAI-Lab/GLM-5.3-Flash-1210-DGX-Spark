@@ -37,9 +37,9 @@ SM="${SM:-121}"                                  # DGX Spark GB10: sm_121 (the e
 ZIG_CPU="${ZIG_CPU:-native}"                     # the image is built on a Spark and runs on Sparks; baseline to move it
 NCCL_WHEEL="${NCCL_WHEEL:-}"                     # non-empty: install this nvidia-nccl-cu13 version over the base image's
 IMAGE="${IMAGE:-}"                               # empty: tensorfold-glm53-spark:<PATCHES_HASH>
-# WITH_VIDEO=1 builds libtfvideo.so (FFmpeg 9.0.2, static) into the image, so VISION=1 serves video_url parts too
-# (issue 8). It adds a few minutes to a build and has its own image tag. 0 (default): video_url parts return HTTP 500.
-WITH_VIDEO="${WITH_VIDEO:-0}"
+# WITH_VIDEO=1 (default) builds libtfvideo.so (FFmpeg 9.0.2, static) into the image, so VISION=1 serves video_url parts too
+# (issue 8). Set WITH_VIDEO=0 to skip FFmpeg (video_url parts return HTTP 500).
+WITH_VIDEO="${WITH_VIDEO:-1}"
 IMAGE_REPO="${IMAGE_REPO:-tensorfold-glm53-spark}"
 DOCKER_BUILD_FLAGS="${DOCKER_BUILD_FLAGS:-}"     # extra docker build flags, word-split (e.g. --progress=plain)
 TF_BIN="${TF_BIN:-/usr/local/bin/tensorfold-native}"

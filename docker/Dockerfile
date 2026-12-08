@@ -149,12 +149,12 @@ RUN shopt -s nullglob \
  && cat "${PREFIX}/BUILD-INFO"
 
 # ---------------------------------------------------------------------------------------------------------------------
-# Video input (WITH_VIDEO=1, off by default): libtfvideo.so, upstream's `zig build video` over the static FFmpeg 9.0.2
+# Video input (WITH_VIDEO=1 by default): libtfvideo.so, upstream's `zig build video` over the static FFmpeg 9.0.2
 # that tools/zig/build_ffmpeg.sh makes (LGPL build: h264/hevc/vp8/vp9/mpeg4 decoders, mov/matroska demuxers), installed
-# in lib/ beside the server, where --vision finds it on the first video_url request. Off, this stage is an empty
-# directory and the image is the same as without it.
+# in lib/ beside the server, where --vision finds it on the first video_url request. Off (WITH_VIDEO=0), this stage is
+# an empty directory.
 FROM build AS video
-ARG WITH_VIDEO=0
+ARG WITH_VIDEO=1
 ARG ZIG_CPU=native
 RUN --mount=type=cache,id=tensorfold-zig-global,target=/root/.cache/zig \
     mkdir -p /video \

@@ -92,7 +92,7 @@ Settings load in order: [scripts/config.sh](scripts/config.sh) defaults < `.env`
 | `PROMPT_CACHE_GIB` | `1` | Device prompt cache budget in GiB (`CACHE_FIRST=1`) |
 | `PREFILL_SHARE` | `0.68` | Prefill share when decoding runs concurrently (`1` = no decode interleaving) |
 | `L2PF` / `L2PF_SITES` | `1` / `f` | L2 weight prefetch on decode (`f` site is tuned for `TP=1` GB10) |
-| `VISION` | `1` | Enable image inputs (`WITH_VIDEO=1` builds FFmpeg video support) |
+| `VISION` | `1` | Enable image + video inputs (`WITH_VIDEO=1` by default, `VISION_MAX_IMAGES=50`, max `64`) |
 | `THINKING` | `0` | Default `--no-thinking` (`1` enables thinking by default) |
 | `REASONING_EFFORT` | `xhigh` | Default reasoning effort (`low`, `medium`, `high`, `xhigh`) |
 | `EFFORT_LINE` | `thinking` | Write `Reasoning Effort` line only when thinking is enabled |
