@@ -1,0 +1,1183 @@
+From 887c8f127793a1b539a9b22e2a2a351ef0051915 Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 19:40:49 +0200
+Subject: [PATCH 53/53] glm v9: prefill EXL3 shx/contig-Xd, shared->ey_i32,
+ TP=1 BF16 gathered, and mm8/KDA/m8 wins
+
+---
+ zig/kernels/cuda/common/kda.cuh         |   6 +-
+ zig/kernels/cuda/exl3_experts.cu        |  89 ++++++++++++--
+ zig/kernels/cuda/exl3_prompt.cuh        | 147 ++++++++++++++++++------
+ zig/kernels/cuda/glm_glue_hc.cuh        |  24 ++--
+ zig/kernels/cuda/glm_mm.cu              |  44 ++++---
+ zig/src/cuda/exl3_prompt.zig            |  31 +++--
+ zig/src/families/glm/cuda_b16.zig       |  15 +++
+ zig/src/families/glm/cuda_dsa_block.zig |   9 +-
+ zig/src/families/glm/cuda_exl3.zig      |   4 +-
+ zig/src/families/glm/cuda_forward.zig   |  60 +++++++---
+ zig/src/families/glm/cuda_glue.zig      |  54 ++++++++-
+ zig/src/families/glm/cuda_kda_block.zig |   9 +-
+ zig/src/families/glm/cuda_mlp.zig       |  15 ++-
+ zig/src/families/glm/cuda_mm.zig        |  25 ++++
+ zig/src/families/glm/cuda_moe.zig       |  20 +++-
+ zig/src/families/glm/cuda_proj.zig      |  14 +++
+ 16 files changed, 461 insertions(+), 105 deletions(-)
+
+diff --git a/zig/kernels/cuda/common/kda.cuh b/zig/kernels/cuda/common/kda.cuh
+index b36937c..89108af 100644
+--- a/zig/kernels/cuda/common/kda.cuh
++++ b/zig/kernels/cuda/common/kda.cuh
+@@ -847,6 +847,8 @@ __device__ __forceinline__ void step_wy16_out_kernel_body(
+             const int d = tid - 128;
+             const float g_mid = g_s[7][d], g_last = g_s[C - 1][d];
+             const float e_mid = __expf(g_mid), e_lm = __expf(g_last - g_mid);
++            // Precompute __expf(g_last) once per channel (kills 64x redundant SFU expf in state update, bit-identical).
++            g_s[C - 1][d] = __expf(g_last);
+ #pragma unroll
+             for (int rr = 0; rr < C; ++rr) {
+                 const float bv = b_s[rr];
+@@ -942,8 +944,8 @@ __device__ __forceinline__ void step_wy16_out_kernel_body(
+         }
+ #pragma unroll
+         for (int kt = 0; kt < 16; ++kt) {
+-            const float g0 = __expf(g_s[C - 1][kt * 8 + 2 * t]);
+-            const float g1 = __expf(g_s[C - 1][kt * 8 + 2 * t + 1]);
++            const float g0 = g_s[C - 1][kt * 8 + 2 * t];
++            const float g1 = g_s[C - 1][kt * 8 + 2 * t + 1];
+             s[kt][0] *= g0; s[kt][1] *= g1;
+             s[kt][2] *= g0; s[kt][3] *= g1;
+             const int col = kt * 8 + g;
+diff --git a/zig/kernels/cuda/exl3_experts.cu b/zig/kernels/cuda/exl3_experts.cu
+index 7f8e10f..4e0d67b 100644
+--- a/zig/kernels/cuda/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_experts.cu
+@@ -44,15 +44,15 @@ extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_1_k8(tf_exl
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_1_k4_m8(tf_exl3::GroupedKArgs a) {
+-    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 4, 8>(a, blockIdx.z, blockIdx.x, blockIdx.y, a.xdiv);
++    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 4, 8, tf_exl3::GroupedKArgs, false, true>(a, blockIdx.z, blockIdx.x, blockIdx.y, a.xdiv);
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_1_k6_m8(tf_exl3::GroupedKArgs a) {
+-    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 6, 8>(a, blockIdx.z, blockIdx.x, blockIdx.y, a.xdiv);
++    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 6, 8, tf_exl3::GroupedKArgs, false, true>(a, blockIdx.z, blockIdx.x, blockIdx.y, a.xdiv);
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_1_k8_m8(tf_exl3::GroupedKArgs a) {
+-    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 8, 8>(a, blockIdx.z, blockIdx.x, blockIdx.y, a.xdiv);
++    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 8, 8, tf_exl3::GroupedKArgs, false, true>(a, blockIdx.z, blockIdx.x, blockIdx.y, a.xdiv);
+ }
+ 
+ // Fused down-projection variants (sk==1): apply fwht128 + svh_d and write directly to y_out (skips z & down_slots_strided).
+@@ -67,13 +67,13 @@ extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_1_k8_down(t
+     tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 8, 16, tf_exl3::GroupedDownArgs, true, true>(a, blockIdx.y, blockIdx.x, blockIdx.z, a.xdiv);
+ }
+ extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_1_k4_m8_down(tf_exl3::GroupedDownArgs a) {
+-    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 4, 8, tf_exl3::GroupedDownArgs, true>(a, blockIdx.y, blockIdx.x, blockIdx.z, a.xdiv);
++    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 4, 8, tf_exl3::GroupedDownArgs, true, true>(a, blockIdx.y, blockIdx.x, blockIdx.z, a.xdiv);
+ }
+ extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_1_k6_m8_down(tf_exl3::GroupedDownArgs a) {
+-    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 6, 8, tf_exl3::GroupedDownArgs, true>(a, blockIdx.y, blockIdx.x, blockIdx.z, a.xdiv);
++    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 6, 8, tf_exl3::GroupedDownArgs, true, true>(a, blockIdx.y, blockIdx.x, blockIdx.z, a.xdiv);
+ }
+ extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_1_k8_m8_down(tf_exl3::GroupedDownArgs a) {
+-    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 8, 8, tf_exl3::GroupedDownArgs, true>(a, blockIdx.y, blockIdx.x, blockIdx.z, a.xdiv);
++    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 8, 8, tf_exl3::GroupedDownArgs, true, true>(a, blockIdx.y, blockIdx.x, blockIdx.z, a.xdiv);
+ }
+ 
+ namespace tf_exl3 {
+@@ -549,6 +549,75 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_k4(const
+     prompt_gu<4, 64, 4>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, smem_raw, rows_sh);
+ }
+ 
++// Specialized single-instantiation 2-bit shared-X gate/up (K%64==0, act_mode=0, limit==0, optional contiguous Xd[first+i]):
++// ~2,500 SASS (vs 8,952 in general gu_k4), coalesced L2::256B weight cp.async, overlapped dec_tile (-63.7 ms / 4096 tok, diff=0).
++extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_k4_shx(const half* __restrict__ X,
++        const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
++        const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
++        half* __restrict__ xd, int K, int N, int xdiv, int skip, int contig_xd) {
++    qmm_frag::grid_launch();
++    qmm_frag::grid_wait();
++    const int cb = blockIdx.x, item = blockIdx.y;
++    if (item >= counts[0]) return;
++    const int e = items[3 * item];
++    if (e == skip) return;
++    const int first = items[3 * item + 1], cnt = items[3 * item + 2];
++    extern __shared__ __align__(16) unsigned char smem_raw[];
++    __shared__ int rows_sh[TPM];
++    if (threadIdx.x < TPM) rows_sh[threadIdx.x] = (int)threadIdx.x < cnt ? members[first + threadIdx.x] : -1;
++    __syncthreads();
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    float acc[TMT][TNB][4];
++    tmain<2, TPM, 4, 64, 4>(X, X, Tg, Tu, rows_sh, cnt, e, K, N >> 4, cb, xdiv, reinterpret_cast<half*>(smem_raw), acc);
++    float* Eg = reinterpret_cast<float*>(smem_raw);
++    const int mat = warp >> 2;
++    const int col0 = (warp & 3) * 32;
++    const int n = cb * 128 + 4 * lane;
++    const uint2 sg2 = *reinterpret_cast<const uint2*>(svh_g + (size_t)e * N + n);
++    const uint2 su2 = *reinterpret_cast<const uint2*>(svh_u + (size_t)e * N + n);
++    const uint2 sd2 = *reinterpret_cast<const uint2*>(suh_d + (size_t)e * N + n);
++    const half* hsg = reinterpret_cast<const half*>(&sg2);
++    const half* hsu = reinterpret_cast<const half*>(&su2);
++    const half* hsd = reinterpret_cast<const half*>(&sd2);
++    float fsg[4], fsu[4], fsd[4];
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++        fsg[j] = __half2float(hsg[j]);
++        fsu[j] = __half2float(hsu[j]);
++        fsd[j] = __half2float(hsd[j]);
++    }
++    for (int hf = 0; hf < 2 && hf * TPH < cnt; ++hf) {
++        if (hf) __syncthreads();
++        tspill(Eg + (size_t)mat * TPH * GU_ES, GU_ES, col0, acc, hf);
++        __syncthreads();
++        for (int i = warp; i < TPH && hf * TPH + i < cnt; i += TNW) {
++            const int idx_out = contig_xd ? (first + hf * TPH + i) : rows_sh[hf * TPH + i];
++            const float4 g4 = *reinterpret_cast<const float4*>(Eg + (size_t)i * GU_ES + 4 * lane);
++            const float4 u4 = *reinterpret_cast<const float4*>(Eg + (size_t)(TPH + i) * GU_ES + 4 * lane);
++            float gv[4] = {g4.x, g4.y, g4.z, g4.w};
++            float uv[4] = {u4.x, u4.y, u4.z, u4.w};
++            fwht128(gv, lane);
++            fwht128(uv, lane);
++            float v[4];
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                float gg = bf16r(gv[j] * HAD_SCALE * fsg[j]);
++                float uu = bf16r(uv[j] * HAD_SCALE * fsu[j]);
++                float act = bf16r(gg / (1.f + expf(-gg)));
++                act = bf16r(act * uu);
++                v[j] = act * fsd[j];
++            }
++            fwht128(v, lane);
++            half* o = xd + (size_t)idx_out * N + n;
++            uint2 packed;
++            __half2* h2 = reinterpret_cast<__half2*>(&packed);
++            h2[0] = __floats2half2_rn(v[0] * HAD_SCALE, v[1] * HAD_SCALE);
++            h2[1] = __floats2half2_rn(v[2] * HAD_SCALE, v[3] * HAD_SCALE);
++            *reinterpret_cast<uint2*>(o) = packed;
++        }
++    }
++}
++
+ // The same at 3 bits: gate and up both 3-bit mcg (tile_words<6>: 96-byte tiles), the arguments tf_exl3_prompt_gu's.
+ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_k6(const half* __restrict__ Xg, const half* __restrict__ Xu,
+         const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
+@@ -650,14 +719,14 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_k6(cons
+ // 3-bit mcg down with MT_W=1, ST=4 (128 cols/CTA, grid.x = D/128, 45.1 KiB SMEM -> 2 CTAs/SM on GB10).
+ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_k6_m1(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
+         const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
+-        float* __restrict__ y, int K, int D, int skip) {
++        float* __restrict__ y, int K, int D, int skip, int contig_xd) {
+     constexpr int M1_SH = 4 * (TPM * 64 + 2 * 8 * 4 * tile_words<6>()) * 2;  // 45,056 B
+     constexpr int M1_EP = TPH * GU_ES * 4;                                    // 16,896 B
+     __shared__ __align__(16) unsigned char smem_raw[M1_SH > M1_EP ? M1_SH : M1_EP];
+     __shared__ int rows_sh[TPM];
+     TF_EXL3_PROMPT_DOWN_HEAD()
+     float acc[TNB][4];
+-    tmain_m1_k64<6, 4>(Xd, Td, rows_sh, cnt, e, K, D >> 4, cb, reinterpret_cast<half*>(smem_raw), acc);
++    tmain_m1_k64<6, 4>(Xd, Td, rows_sh, cnt, e, K, D >> 4, cb, reinterpret_cast<half*>(smem_raw), acc, contig_xd ? first : -1);
+     float* Ed = reinterpret_cast<float*>(smem_raw);
+     const int g = lane >> 2, t = lane & 3;
+     const int n = cb * 128 + 4 * lane;
+@@ -697,7 +766,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_k6_m1_a
+         const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
+         const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
+         const half* __restrict__ svh_d, const float* __restrict__ wts, int* __restrict__ sy_i32,
+-        int K, int D, int slots, int cb_per_g, int skip) {
++        int K, int D, int slots, int cb_per_g, int skip, int contig_xd) {
+     constexpr int M1_SH = 4 * (TPM * 64 + 2 * 8 * 4 * tile_words<6>()) * 2;
+     constexpr int M1_EP = TPH * GU_ES * 4;
+     __shared__ __align__(16) unsigned char smem_raw[M1_SH > M1_EP ? M1_SH : M1_EP];
+@@ -713,7 +782,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_k6_m1_a
+     __syncthreads();
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+     float acc[TNB][4];
+-    tmain_m1_k64<6, 4>(Xd, Td, rows_sh, cnt, e, K, D >> 4, cb, reinterpret_cast<half*>(smem_raw), acc);
++    tmain_m1_k64<6, 4>(Xd, Td, rows_sh, cnt, e, K, D >> 4, cb, reinterpret_cast<half*>(smem_raw), acc, contig_xd ? first : -1);
+     float* Ed = reinterpret_cast<float*>(smem_raw);
+     const int g = lane >> 2, t = lane & 3;
+     const int n = cb * 128 + 4 * lane;
+diff --git a/zig/kernels/cuda/exl3_prompt.cuh b/zig/kernels/cuda/exl3_prompt.cuh
+index 886954f..6a1146e 100644
+--- a/zig/kernels/cuda/exl3_prompt.cuh
++++ b/zig/kernels/cuda/exl3_prompt.cuh
+@@ -21,6 +21,9 @@ __device__ __forceinline__ void decode_tile_p(const uint32_t* tile, int lane, ui
+ __device__ __forceinline__ void cp_async16(void* dst, const void* src, bool valid) {
+     tf_common::cp16z(dst, src, valid);
+ }
++__device__ __forceinline__ void cp_async16_l2(void* dst, const void* src) {
++    asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;\n" :: "r"(tf_common::smem(dst)), "l"(src));
++}
+ using tf_common::cp_commit;
+ using tf_common::cp_wait;
+ using qmm_frag::ldmatrix4;
+@@ -110,11 +113,14 @@ __device__ __forceinline__ void tmain(const half* __restrict__ X0, const half* _
+         const int idx = threadIdx.x + u * TT;
+         w_live[u] = idx < W_TOTAL;
+         if (w_live[u]) {
+-            const int q = idx / (TKT_ * PIECES), kk = (idx / PIECES) % TKT_, part = idx % PIECES;
++            // Coalesced mapping: kk outer, q (0..15) middle, part inner -> contiguous 512B/768B bursts per warp!
++            const int kk = idx / (16 * PIECES);
++            const int rem = idx % (16 * PIECES);
++            const int q = rem / PIECES, part = rem % PIECES;
+             int wm, nt;
+             ttile<MATS>(q, cb, wm, nt);
+             w_src_base[u] = (wm ? T1 : T0) + ((size_t)kk * NTILES + nt) * TW + part * 4;
+-            w_dst_off[u] = (uint32_t)(((size_t)q * TKT_ + kk) * TW + part * 4);
++            w_dst_off[u] = (uint32_t)(((size_t)kk * 16 + q) * TW + part * 4);
+         } else {
+             w_src_base[u] = T0;
+             w_dst_off[u] = 0;
+@@ -132,7 +138,7 @@ __device__ __forceinline__ void tmain(const half* __restrict__ X0, const half* _
+         const size_t w_off = (size_t)chunk * w_chunk_stride;
+ #pragma unroll
+         for (int u = 0; u < W_ITERS; ++u) {
+-            if (w_live[u]) cp_async16(wdst + w_dst_off[u], w_src_base[u] + w_off, true);
++            if (w_live[u]) cp_async16_l2(wdst + w_dst_off[u], w_src_base[u] + w_off);
+         }
+     };
+     // Hoist lane_start<K2> once per thread (constant across all chunks/kk/i).
+@@ -173,14 +179,35 @@ __device__ __forceinline__ void tmain(const half* __restrict__ X0, const half* _
+                     const int sc = (TBK_ == 64) ? (ch ^ (row & 7)) : ch;
+                     ldmatrix4(rx[jb], xs + (size_t)row * TXS_ + sc * 8);
+                 }
++                if constexpr (TMT == 2 && TPM / 16 == 4) {
++                    uint32_t ai0[4], ai1[4];
++                    dec_tile(ws + ((size_t)kk * 16 + warp * 2) * TW, ai0);
+ #pragma unroll
+-                for (int i = 0; i < TMT; ++i) {
+-                    uint32_t ai[4];
+-                    dec_tile(ws + ((size_t)(warp * TMT + i) * TKT_ + kk) * TW, ai);
++                    for (int jb = 0; jb < 2; ++jb) {
++                        qmm_frag::mma_f16(acc[0][2 * jb], ai0, rx[jb][0], rx[jb][1]);
++                        qmm_frag::mma_f16(acc[0][2 * jb + 1], ai0, rx[jb][2], rx[jb][3]);
++                    }
++                    dec_tile(ws + ((size_t)kk * 16 + warp * 2 + 1) * TW, ai1);
+ #pragma unroll
+-                    for (int jb = 0; jb < TPM / 16; ++jb) {
+-                        qmm_frag::mma_f16(acc[i][2 * jb], ai, rx[jb][0], rx[jb][1]);
+-                        qmm_frag::mma_f16(acc[i][2 * jb + 1], ai, rx[jb][2], rx[jb][3]);
++                    for (int jb = 2; jb < 4; ++jb) {
++                        qmm_frag::mma_f16(acc[0][2 * jb], ai0, rx[jb][0], rx[jb][1]);
++                        qmm_frag::mma_f16(acc[0][2 * jb + 1], ai0, rx[jb][2], rx[jb][3]);
++                    }
++#pragma unroll
++                    for (int jb = 0; jb < 4; ++jb) {
++                        qmm_frag::mma_f16(acc[1][2 * jb], ai1, rx[jb][0], rx[jb][1]);
++                        qmm_frag::mma_f16(acc[1][2 * jb + 1], ai1, rx[jb][2], rx[jb][3]);
++                    }
++                } else {
++#pragma unroll
++                    for (int i = 0; i < TMT; ++i) {
++                        uint32_t ai[4];
++                        dec_tile(ws + ((size_t)kk * 16 + warp * TMT + i) * TW, ai);
++#pragma unroll
++                        for (int jb = 0; jb < TPM / 16; ++jb) {
++                            qmm_frag::mma_f16(acc[i][2 * jb], ai, rx[jb][0], rx[jb][1]);
++                            qmm_frag::mma_f16(acc[i][2 * jb + 1], ai, rx[jb][2], rx[jb][3]);
++                        }
+                     }
+                 }
+             }
+@@ -200,7 +227,7 @@ __device__ __forceinline__ void tmain(const half* __restrict__ X0, const half* _
+ #pragma unroll
+                 for (int i = 0; i < TMT; ++i) {
+                     uint32_t ai[4];
+-                    dec_tile(ws + ((size_t)(warp * TMT + i) * TKT_ + kk) * TW, ai);
++                    dec_tile(ws + ((size_t)kk * 16 + warp * TMT + i) * TW, ai);
+ #pragma unroll
+                     for (int jb = 0; jb < TPM / 16; ++jb) {
+                         if (jb < nblocks) {
+@@ -299,10 +326,11 @@ __device__ __forceinline__ void tgateup(const half* __restrict__ Xg, const half*
+     }
+ }
+ 
+-// Down-projection main loop with MT_W=1 (8 warps x 1 tile = 128 cols/CTA, lower register pressure, faster K2=6 down).
++// Down-projection main loop with MT_W=1 (8 warps x 1 tile = 128 cols/CTA):
++// Coalesced kk-outer L2::256B weight cp.async + ldmatrix4-before-decode + double-buffered ai + optional contiguous Xd[first+i].
+ template <int K2, int ST = 4>
+ __device__ __forceinline__ void tmain_m1_k64(const half* __restrict__ X0, const uint64_t* __restrict__ tp0,
+-        const int* rows_sh, int cnt, int e, int K, int NTILES, int cb, half* stage, float (&acc)[TNB][4]) {
++        const int* rows_sh, int cnt, int e, int K, int NTILES, int cb, half* stage, float (&acc)[TNB][4], int contig_first = -1) {
+     constexpr int TKT_ = 4, TW = tile_words<K2>(), PIECES = TW / 4;
+     constexpr int SH = TPM * 64 + 2 * 8 * TKT_ * TW;
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+@@ -323,7 +351,7 @@ __device__ __forceinline__ void tmain_m1_k64(const half* __restrict__ X0, const
+         const int i = idx >> 3, j = idx & 7;
+         x_live[u] = (i < nblocks * 16);
+         if (x_live[u]) {
+-            const int r = rows_sh[i];
++            const int r = (contig_first >= 0) ? (i < cnt ? contig_first + i : -1) : rows_sh[i];
+             x_valid[u] = r >= 0;
+             x_src_base[u] = X0 + (size_t)(r < 0 ? 0 : r) * K + j * 8;
+             x_dst_off[u] = (uint32_t)(i * 64 + (j ^ (i & 7)) * 8);
+@@ -341,10 +369,12 @@ __device__ __forceinline__ void tmain_m1_k64(const half* __restrict__ X0, const
+         const int idx = threadIdx.x + u * TT;
+         w_live[u] = idx < W_TOTAL;
+         if (w_live[u]) {
+-            const int q = idx / (TKT_ * PIECES), kk = (idx / PIECES) % TKT_, part = idx % PIECES;
++            const int kk = idx / (8 * PIECES);
++            const int rem = idx % (8 * PIECES);
++            const int q = rem / PIECES, part = rem % PIECES;
+             const int nt = cb * 8 + q;
+             w_src_base[u] = T0 + ((size_t)kk * NTILES + nt) * TW + part * 4;
+-            w_dst_off[u] = (uint32_t)((q * TKT_ + kk) * TW + part * 4);
++            w_dst_off[u] = (uint32_t)((kk * 8 + q) * TW + part * 4);
+         } else {
+             w_src_base[u] = T0; w_dst_off[u] = 0;
+         }
+@@ -360,13 +390,27 @@ __device__ __forceinline__ void tmain_m1_k64(const half* __restrict__ X0, const
+         const size_t w_off = (size_t)chunk * w_chunk_stride;
+ #pragma unroll
+         for (int u = 0; u < W_ITERS; ++u)
+-            if (w_live[u]) cp_async16(wdst + w_dst_off[u], w_src_base[u] + w_off, true);
++            if (w_live[u]) cp_async16_l2(wdst + w_dst_off[u], w_src_base[u] + w_off);
++    };
++    int lword, loff;
++    lane_start<K2>(lane, lword, loff);
++    auto dec_w = [&](const uint32_t* tile, uint32_t (&ai)[4]) {
++        uint32_t w[lane_words<K2>()];
++#pragma unroll
++        for (int ii = 0; ii < lane_words<K2>(); ++ii) {
++            const int idx = lword + ii;
++            w[ii] = tile[idx >= TW ? idx - TW : idx];
++        }
++        uint32_t b0[2], b1[2];
++        decode_lane<K2, CB_MCG>(w, lane, b0, b1);
++        ai[0] = b0[0]; ai[1] = b1[0]; ai[2] = b0[1]; ai[3] = b1[1];
+     };
+ #pragma unroll
+     for (int c = 0; c < ST - 1; ++c) {
+         if (c < chunks) load(c);
+         cp_commit();
+     }
++    const bool full = (nblocks == TPM / 16);
+     for (int c = 0; c < chunks; ++c) {
+         cp_wait<ST - 2>();
+         __syncthreads();
+@@ -374,32 +418,65 @@ __device__ __forceinline__ void tmain_m1_k64(const half* __restrict__ X0, const
+         cp_commit();
+         const half* base = stage + (size_t)(c % ST) * SH;
+         const uint32_t* ws = reinterpret_cast<const uint32_t*>(base + TPM * 64);
+-        const bool full = (nblocks == TPM / 16);
++        if (full) {
++            uint32_t ai_cur[4], ai_nxt[4];
++            uint32_t rx[4][4];
++#pragma unroll
++            for (int jb = 0; jb < 4; ++jb) {
++                const int row = jb * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
++                const int ch = ((lane >> 3) & 1);
++                ldmatrix4(rx[jb], base + (size_t)row * 64 + (ch ^ (row & 7)) * 8);
++            }
++            dec_w(ws + (size_t)warp * TW, ai_cur);
+ #pragma unroll
+-        for (int kk = 0; kk < TKT_; ++kk) {
+-            uint32_t b0[2], b1[2];
+-            decode_tile_p<K2>(ws + ((size_t)warp * TKT_ + kk) * TW, lane, b0, b1);
+-            const uint32_t ai[4] = {b0[0], b1[0], b0[1], b1[1]};
+-            if (full) {
++            for (int kk = 0; kk < TKT_; ++kk) {
++                if (kk + 1 < TKT_) {
+ #pragma unroll
+-                for (int jb = 0; jb < TPM / 16; ++jb) {
+-                    uint32_t r[4];
+-                    const int row = jb * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
+-                    const int ch = kk * 2 + ((lane >> 3) & 1);
+-                    ldmatrix4(r, base + (size_t)row * 64 + (ch ^ (row & 7)) * 8);
+-                    qmm_frag::mma_f16(acc[2 * jb], ai, r[0], r[1]);
+-                    qmm_frag::mma_f16(acc[2 * jb + 1], ai, r[2], r[3]);
++                    for (int jb = 0; jb < 2; ++jb) {
++                        qmm_frag::mma_f16(acc[2 * jb], ai_cur, rx[jb][0], rx[jb][1]);
++                        qmm_frag::mma_f16(acc[2 * jb + 1], ai_cur, rx[jb][2], rx[jb][3]);
++                    }
++                    dec_w(ws + ((size_t)(kk + 1) * 8 + warp) * TW, ai_nxt);
++#pragma unroll
++                    for (int jb = 2; jb < 4; ++jb) {
++                        qmm_frag::mma_f16(acc[2 * jb], ai_cur, rx[jb][0], rx[jb][1]);
++                        qmm_frag::mma_f16(acc[2 * jb + 1], ai_cur, rx[jb][2], rx[jb][3]);
++                    }
++#pragma unroll
++                    for (int jb = 0; jb < 4; ++jb) {
++                        const int row = jb * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
++                        const int ch = (kk + 1) * 2 + ((lane >> 3) & 1);
++                        ldmatrix4(rx[jb], base + (size_t)row * 64 + (ch ^ (row & 7)) * 8);
++                    }
++#pragma unroll
++                    for (int q = 0; q < 4; ++q) ai_cur[q] = ai_nxt[q];
++                } else {
++#pragma unroll
++                    for (int jb = 0; jb < 4; ++jb) {
++                        qmm_frag::mma_f16(acc[2 * jb], ai_cur, rx[jb][0], rx[jb][1]);
++                        qmm_frag::mma_f16(acc[2 * jb + 1], ai_cur, rx[jb][2], rx[jb][3]);
++                    }
+                 }
+-            } else {
++            }
++        } else {
+ #pragma unroll
+-                for (int jb = 0; jb < TPM / 16; ++jb) {
++            for (int kk = 0; kk < TKT_; ++kk) {
++                uint32_t rx[4][4];
++#pragma unroll
++                for (int jb = 0; jb < 4; ++jb) {
+                     if (jb < nblocks) {
+-                        uint32_t r[4];
+                         const int row = jb * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
+                         const int ch = kk * 2 + ((lane >> 3) & 1);
+-                        ldmatrix4(r, base + (size_t)row * 64 + (ch ^ (row & 7)) * 8);
+-                        qmm_frag::mma_f16(acc[2 * jb], ai, r[0], r[1]);
+-                        qmm_frag::mma_f16(acc[2 * jb + 1], ai, r[2], r[3]);
++                        ldmatrix4(rx[jb], base + (size_t)row * 64 + (ch ^ (row & 7)) * 8);
++                    }
++                }
++                uint32_t ai[4];
++                dec_w(ws + ((size_t)kk * 8 + warp) * TW, ai);
++#pragma unroll
++                for (int jb = 0; jb < 4; ++jb) {
++                    if (jb < nblocks) {
++                        qmm_frag::mma_f16(acc[2 * jb], ai, rx[jb][0], rx[jb][1]);
++                        qmm_frag::mma_f16(acc[2 * jb + 1], ai, rx[jb][2], rx[jb][3]);
+                     }
+                 }
+             }
+diff --git a/zig/kernels/cuda/glm_glue_hc.cuh b/zig/kernels/cuda/glm_glue_hc.cuh
+index f6d8530..02ab364 100644
+--- a/zig/kernels/cuda/glm_glue_hc.cuh
++++ b/zig/kernels/cuda/glm_glue_hc.cuh
+@@ -105,13 +105,13 @@ extern "C" __global__ void __launch_bounds__(1024)
+   }
+ }
+ 
+-// Multi-row decode hc_partial (4 <= rows <= 16): grid=(16, 3) = 48 CTAs (1 wave on GB10), reads fn ONCE across all rows.
++// Multi-row decode hc_partial (1 <= rows <= 32): grid=(16, 3) = 48 CTAs (1 wave on GB10), reads fn ONCE across all rows.
+ extern "C" __global__ void __launch_bounds__(1024, 1)
+     tf_glm_hc_partial_dec(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ fn,
+                           float* __restrict__ part, int64_t wide, int nb, int rows) {
+   glm_pdl::enter();
+-  __shared__ float dots[16][8][8];
+-  __shared__ float smem_ss[16][4];
++  __shared__ float dots[32][8][8];
++  __shared__ float smem_ss[32][4];
+   const int64_t b = blockIdx.x, kb = wide / nb;
+   const int ig = blockIdx.y;
+   const int grp = threadIdx.x >> 7, t = threadIdx.x & 127, c = t & 15, m0 = (t >> 4) & 7;
+@@ -154,8 +154,8 @@ extern "C" __global__ void __launch_bounds__(1024, 1)
+     float acc = 0.0f;
+     for (int s = 0; s < steps; ++s) acc = acc + dots[r][s][m];
+     part[((int64_t)r * nb + b) * 32 + (m + 8 * ig)] = acc;
+-  } else if (ig == 0 && threadIdx.x >= 128 && threadIdx.x < 128 + rows) {
+-    const int r = threadIdx.x - 128;
++  } else if (ig == 0 && threadIdx.x >= 256 && threadIdx.x < 256 + rows) {
++    const int r = threadIdx.x - 256;
+     part[((int64_t)r * nb + b) * 32 + 24] = (smem_ss[r][0] + smem_ss[r][2]) + (smem_ss[r][1] + smem_ss[r][3]);
+   }
+ }
+@@ -561,7 +561,7 @@ __device__ __forceinline__ void hc_post_partial_r16_mma_body(
+       float branch[8] = {};
+       if constexpr (COMBINE) {
+         if (slots == 0) {
+-          glm_glue::ld8(sy + r * d + c, branch);
++          if (sy != nullptr) glm_glue::ld8(sy + r * d + c, branch);
+           const int4 a0 = *reinterpret_cast<const int4*>(static_cast<const int*>(g_or_ey) + r * d + c);
+           const int4 a1 = *reinterpret_cast<const int4*>(static_cast<const int*>(g_or_ey) + r * d + c + 4);
+           constexpr float INV_SCALE = 1.0f / 65536.0f;
+@@ -597,7 +597,8 @@ __device__ __forceinline__ void hc_post_partial_r16_mma_body(
+           }
+         }
+       } else {
+-        glm_glue::ld8(static_cast<const float*>(g_or_ey) + r * d + c, branch);
++        if (y_f32) glm_glue::ld8(static_cast<const float*>(g_or_ey) + r * d + c, branch);
++        else glm_glue::ld8(static_cast<const __nv_bfloat16*>(g_or_ey) + r * d + c, branch);
+       }
+       float xv[S][8];
+ #pragma unroll
+@@ -714,6 +715,15 @@ extern "C" __global__ void __launch_bounds__(256, 2)
+   hc_post_partial_r16_mma_body<false>(x, xout, g, 1, nullptr, nullptr, 0, post, comb, fn, part, d, rows);
+ }
+ 
++extern "C" __global__ void __launch_bounds__(256, 2)
++    tf_glm_hc_post_partial_mma_bf16(const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ xout,
++                                    const __nv_bfloat16* __restrict__ g, const float* __restrict__ post,
++                                    const float* __restrict__ comb, const __nv_bfloat16* __restrict__ fn,
++                                    float* __restrict__ part, int64_t d, int64_t rows) {
++  glm_pdl::enter();
++  hc_post_partial_r16_mma_body<false>(x, xout, g, 0, nullptr, nullptr, 0, post, comb, fn, part, d, rows);
++}
++
+ extern "C" __global__ void __launch_bounds__(256, 2)
+     tf_glm_hc_post_partial_combine_mma(const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ xout,
+                                        const void* __restrict__ ey, int y_f32, const float* __restrict__ sy,
+diff --git a/zig/kernels/cuda/glm_mm.cu b/zig/kernels/cuda/glm_mm.cu
+index 7c30840..8ec6de2 100644
+--- a/zig/kernels/cuda/glm_mm.cu
++++ b/zig/kernels/cuda/glm_mm.cu
+@@ -152,11 +152,28 @@ __device__ __forceinline__ void mm_kernel(const __nv_bfloat16* __restrict__ x, l
+     const int t0 = n0 >> 3;                                   // the block's first column tile
+     auto stage = [&](int st) { return buf + st * T::STAGE; };
+     const int xr = min(BM, M - m0);
++    // Hoist BITS==8 decode base pointers out of the K-group loop (bit-identical, -0.18 ms/r across k.proj + k.o).
++    const int b0_8 = t0 >> 3;
++    const int tib_8 = min(8, N8 - (b0_8 << 3));
++    const long long w_blk_base_8 = (long long)(b0_8 << 3) * KG;
++    const int total_c_8 = tib_8 * (32 * T::WPC * 4 / 16);
++    const unsigned char* wsrc_base_8 = reinterpret_cast<const unsigned char*>(w) + w_blk_base_8 * 512LL + tid * 16;
++    const long long wstep_8 = (long long)tib_8 * 512LL;
++    const __half* ssrc_base_8 = s + (w_blk_base_8 + tid) * 8LL;
++    const long long sstep_8 = (long long)tib_8 * 8LL;
++    const int xr_h = tid >> 3, xch_h = tid & 7;
++    const bool xok_h = xr_h < xr;
++    const __nv_bfloat16* xsrc_h = x + (long long)(m0 + (xok_h ? xr_h : 0)) * ldx + xch_h * 8;
++    const int xdst_h = xr_h * T::ROW + swz<T::CHUNKS>(xr_h, xch_h) * 16;
+     auto loadX = [&](int st, int g) {
+         unsigned char* p = stage(st);
+-        for (int c = tid; c < xr * T::CHUNKS; c += T::THREADS) {
+-            const int r = c / T::CHUNKS, ch = c % T::CHUNKS;
+-            cp16(p + r * T::ROW + swz<T::CHUNKS>(r, ch) * 16, x + (long long)(m0 + r) * ldx + g * 64 + ch * 8);
++        if constexpr (BITS == 8 && BM <= 16 && T::THREADS >= BM * T::CHUNKS) {
++            if (xok_h) cp16(p + xdst_h, xsrc_h + g * 64);
++        } else {
++            for (int c = tid; c < xr * T::CHUNKS; c += T::THREADS) {
++                const int r = c / T::CHUNKS, ch = c % T::CHUNKS;
++                cp16(p + r * T::ROW + swz<T::CHUNKS>(r, ch) * 16, x + (long long)(m0 + r) * ldx + g * 64 + ch * 8);
++            }
+         }
+     };
+     auto loadW = [&](int st, int g) {
+@@ -164,16 +181,13 @@ __device__ __forceinline__ void mm_kernel(const __nv_bfloat16* __restrict__ x, l
+         constexpr int PER_TILE = 32 * T::WPC * 4 / 16;        // 16-byte pieces of one column tile's chunks
+         if constexpr (BITS == 8) {
+             // Contiguous 64-col block layout [blk][g][in_blk][lane]: 1 single 4 KiB burst + 128 B scale line per K-group.
+-            const int b0 = t0 >> 3;
+-            const int tib = min(8, N8 - (b0 << 3));
+-            const long long base_tile = (long long)(b0 << 3) * KG + (long long)g * tib;
+-            const unsigned char* wsrc = reinterpret_cast<const unsigned char*>(w) + base_tile * 512LL;
+-            const int total_c = tib * PER_TILE;
+-            for (int c = tid; c < total_c; c += T::THREADS)
+-                cp16_l2(pw + c * 16, wsrc + c * 16);
++            const unsigned char* wsrc = wsrc_base_8 + (long long)g * wstep_8;
++            if (tid < total_c_8) cp16_l2(pw + tid * 16, wsrc);
++            if constexpr (T::THREADS < 256) {
++                if (tid + T::THREADS < total_c_8) cp16_l2(pw + (tid + T::THREADS) * 16, wsrc + T::THREADS * 16);
++            }
+             unsigned char* ps = pw + T::W;
+-            if (tid < tib)
+-                cp16_l2(ps + tid * 16, s + (base_tile + tid) * 8LL);
++            if (tid < tib_8) cp16_l2(ps + tid * 16, ssrc_base_8 + (long long)g * sstep_8);
+         } else {
+             for (int c = tid; c < 8 * PER_TILE; c += T::THREADS) {
+                 const int tt = c / PER_TILE, off = c % PER_TILE;
+@@ -455,7 +469,11 @@ __device__ __forceinline__ void mm_kernel(
+                 const int row = m0 + wm * 32 + i * 16 + (lane >> 2) + h * 8;
+                 if (row >= M) continue;
+                 const float v0 = acc[i][j][2 * h], v1 = acc[i][j][2 * h + 1];
+-                if (f32) {
++                if (f32 == 2) {
++                    int* dst = reinterpret_cast<int*>(out) + (long long)row * N + col;
++                    dst[0] = __float2int_rn(fminf(fmaxf(v0 * 65536.0f, -2.0e8f), 2.0e8f));
++                    dst[1] = __float2int_rn(fminf(fmaxf(v1 * 65536.0f, -2.0e8f), 2.0e8f));
++                } else if (f32) {
+                     float* dst = reinterpret_cast<float*>(out) + (long long)row * N + col;
+                     dst[0] = v0;
+                     dst[1] = v1;
+diff --git a/zig/src/cuda/exl3_prompt.zig b/zig/src/cuda/exl3_prompt.zig
+index a587c2c..e80fdb5 100644
+--- a/zig/src/cuda/exl3_prompt.zig
++++ b/zig/src/cuda/exl3_prompt.zig
+@@ -79,10 +79,13 @@ pub const Kernels = struct {
+     down_k6_m1: Function, // 3-bit down (128 cols/CTA, MT_W=1, TBK=64)
+     down_k6_m1_atomic: Function, // 3-bit down column-grouped FP32 atomicAdd directly into sy (skips 8-slot ey)
+     gateup_k4: Function, // 2-bit gate and up, gateup's arguments (49.2 KiB dynamic SMEM)
++    gateup_k4_shx: Function, // specialized 2-bit shared-X gate/up (K%64==0, act_mode=0, limit=0, optional contig Xd)
+     down_k4: Function, // 2-bit down, down's arguments
+     pub fn resolve(mod: Module) !Kernels {
+         const gu_k4 = try mod.function("tf_exl3_prompt_gu_k4");
+         try gu_k4.allowDynamicShared(49152);
++        const gu_k4_shx = try mod.function("tf_exl3_prompt_gu_k4_shx");
++        try gu_k4_shx.allowDynamicShared(49152);
+         return .{
+             .rotate = try mod.function("tf_exl3_prompt_rotate"),
+             .gateup = try mod.function("tf_exl3_prompt_gu"),
+@@ -92,6 +95,7 @@ pub const Kernels = struct {
+             .down_k6_m1 = try mod.function("tf_exl3_prompt_down_k6_m1"),
+             .down_k6_m1_atomic = try mod.function("tf_exl3_prompt_down_k6_m1_atomic"),
+             .gateup_k4 = gu_k4,
++            .gateup_k4_shx = gu_k4_shx,
+             .down_k4 = try mod.function("tf_exl3_prompt_down_k4"),
+         };
+     }
+@@ -117,15 +121,22 @@ pub const Kernels = struct {
+         }
+         const items = grouped.maxItems(routed_pairs, route_count, tile);
+         const gu_smem: u32 = if (w.gu == 4) 49152 else 0;
+-        try goSmem(if (w.gu == 4) k.gateup_k4 else if (w.gu == 6) k.gateup_k6 else k.gateup, s, .{ l.width / 128, items, 1 }, 256, gu_smem, e.pdl, .{ sc.xg, sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(if (l.shared_input) sc.slots else 1), l.limit, l.act_mode, skip_id });
+-        if (w.d == 6 and (l.width & 63) == 0) {
+-            try go(k.down_k6_m1, s, .{ l.dims / 128, items, 1 }, 256, e.pdl, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, y, i(l.width), i(l.dims), skip_id });
++        const use_shx = w.gu == 4 and l.shared_input and (l.dims & 63) == 0 and l.limit == 0.0 and l.act_mode == 0;
++        const use_m1 = w.d == 6 and (l.width & 63) == 0;
++        const contig_xd: i32 = if (use_shx and use_m1) 1 else 0;
++        if (use_shx) {
++            try goSmem(k.gateup_k4_shx, s, .{ l.width / 128, items, 1 }, 256, gu_smem, e.pdl, .{ sc.xg, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(sc.slots), skip_id, contig_xd });
++        } else {
++            try goSmem(if (w.gu == 4) k.gateup_k4 else if (w.gu == 6) k.gateup_k6 else k.gateup, s, .{ l.width / 128, items, 1 }, 256, gu_smem, e.pdl, .{ sc.xg, sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(if (l.shared_input) sc.slots else 1), l.limit, l.act_mode, skip_id });
++        }
++        if (use_m1) {
++            try go(k.down_k6_m1, s, .{ l.dims / 128, items, 1 }, 256, e.pdl, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, y, i(l.width), i(l.dims), skip_id, contig_xd });
+         } else {
+             try go(if (w.d == 4) k.down_k4 else if (w.d == 6) k.down_k6 else k.down, s, .{ l.dims / 256, items, 1 }, 256, e.pdl, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, y, i(l.width), i(l.dims), skip_id });
+         }
+     }
+ 
+-    pub fn runAtomicSy(k: Kernels, e: *const ex.Experts, router: grouped.Router, s: Stream, l: ex.Layer, x: u64, stride: usize, picks: u64, wts: u64, rows: usize, sc: Scratch, p: grouped.Plan, sy: u64, skip: ?usize) !void {
++    pub fn runAtomicSy(k: Kernels, e: *const ex.Experts, router: grouped.Router, s: Stream, l: ex.Layer, x: u64, stride: usize, picks: u64, wts: u64, rows: usize, sc: Scratch, p: grouped.Plan, sy: u64, skip: ?usize, zero_sy: bool) !void {
+         if (!canAtomicSy(l) or rows == 0 or rows > sc.rows or stride < l.dims or stride > std.math.maxInt(i32)) return error.Exl3Shape;
+         _ = try bytes(l, rows, sc.slots);
+         if (skip) |id| if (id != l.experts or l.experts == grouped.max_experts) return error.Exl3Shape;
+@@ -145,11 +156,17 @@ pub const Kernels = struct {
+         }
+         const items = grouped.maxItems(routed_pairs, route_count, tile);
+         const gu_smem: u32 = if (w.gu == 4) 49152 else 0;
+-        try goSmem(if (w.gu == 4) k.gateup_k4 else if (w.gu == 6) k.gateup_k6 else k.gateup, s, .{ l.width / 128, items, 1 }, 256, gu_smem, e.pdl, .{ sc.xg, sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(if (l.shared_input) sc.slots else 1), l.limit, l.act_mode, skip_id });
++        const use_shx = w.gu == 4 and l.shared_input and (l.dims & 63) == 0 and l.limit == 0.0 and l.act_mode == 0;
++        const contig_xd: i32 = if (use_shx) 1 else 0;
++        if (use_shx) {
++            try goSmem(k.gateup_k4_shx, s, .{ l.width / 128, items, 1 }, 256, gu_smem, e.pdl, .{ sc.xg, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(sc.slots), skip_id, contig_xd });
++        } else {
++            try goSmem(if (w.gu == 4) k.gateup_k4 else if (w.gu == 6) k.gateup_k6 else k.gateup, s, .{ l.width / 128, items, 1 }, 256, gu_smem, e.pdl, .{ sc.xg, sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(if (l.shared_input) sc.slots else 1), l.limit, l.act_mode, skip_id });
++        }
+         const groups: usize = if (rows > 2048) 4 else if (rows > 1024) 2 else 1;
+         const cb_per_g: usize = (l.dims / 128) / groups;
+-        try s.d.check(s.d.api.cuMemsetD32Async(sy, 0, rows * l.dims, s.handle), "cuMemsetD32Async");
+-        try go(k.down_k6_m1_atomic, s, .{ cb_per_g, items, groups }, 256, e.pdl, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, wts, sy, i(l.width), i(l.dims), i(sc.slots), i(cb_per_g), skip_id });
++        if (zero_sy) try s.d.check(s.d.api.cuMemsetD32Async(sy, 0, rows * l.dims, s.handle), "cuMemsetD32Async");
++        try go(k.down_k6_m1_atomic, s, .{ cb_per_g, items, groups }, 256, e.pdl, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, wts, sy, i(l.width), i(l.dims), i(sc.slots), i(cb_per_g), skip_id, contig_xd });
+     }
+ };
+ 
+diff --git a/zig/src/families/glm/cuda_b16.zig b/zig/src/families/glm/cuda_b16.zig
+index 9662db1..6e13868 100644
+--- a/zig/src/families/glm/cuda_b16.zig
++++ b/zig/src/families/glm/cuda_b16.zig
+@@ -54,6 +54,21 @@ pub fn partBytes(m: usize, n: usize, k: usize) usize {
+     return if (m >= rows_from or sk == 1) 0 else sk * m * n * 4;
+ }
+ 
++/// Whether `w` can write Q16 int32 directly via prompt8_64x128 (8-bit packed prompt path).
++pub fn canMatmulQ16(set: glue.Set, w: u64, m: usize, n: usize, k: usize) bool {
++    const mk = set.mm orelse return false;
++    if (mk.prompt_fixed_k or !set.prompt or m < rows_from or k % bk != 0 or n % 8 != 0) return false;
++    const p = set.packs orelse return false;
++    return p.tiled(w, n, k).bits == 8;
++}
++
++/// Prompt 8-bit matmul writing Q16-scaled int32 directly into `out`.
++pub fn matmulQ16(set: glue.Set, stream: cuda.Stream, x: u64, x_stride: usize, w: u64, out: u64, part: u64, m: usize, n: usize, k: usize) !void {
++    const mk = set.mm orelse return error.BadShape;
++    const p = set.packs orelse return error.BadShape;
++    return mm.matmulQ16(mk, stream, x, x_stride, p.tiled(w, n, k), out, part, m);
++}
++
+ /// qmm.matmul for a B16 weight: out [m][n] bf16 (fp32 with `wide`) = x . w; 128+ rows sum in registers, else `part`.
+ pub fn matmul(set: glue.Set, stream: cuda.Stream, x: u64, x_stride: usize, w: u64, out: u64, part: u64, m: usize, n: usize, k: usize, wide: bool) !void {
+     if (k % bk != 0) return error.KNotMultipleOf64;
+diff --git a/zig/src/families/glm/cuda_dsa_block.zig b/zig/src/families/glm/cuda_dsa_block.zig
+index 541f3d7..4d0b421 100644
+--- a/zig/src/families/glm/cuda_dsa_block.zig
++++ b/zig/src/families/glm/cuda_dsa_block.zig
+@@ -93,10 +93,15 @@ pub fn block(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, x
+     try fill(k.set, stream, l, s, 0, rows, out);
+ }
+ 
++/// forward.out_proj's fill for the DSA block: o_proj of rows lo..hi (s.vn) into out [hi - lo][dims] (fp32 if wide, else bf16).
++pub fn fillOut(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, lo: usize, hi: usize, out: u64, wide: bool) !void {
++    const w = l.heads * l.dv;
++    try projection.matmul(set, stream, l.o, s.vn + lo * w * 2, w, out, s.mm_part, hi - lo, l.dims, w, wide);
++}
++
+ /// forward.out_proj's fill for the DSA block: o_proj of rows lo..hi (s.vn) into out [hi - lo][dims] fp32.
+ pub fn fill(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, lo: usize, hi: usize, out: u64) !void {
+-    const w = l.heads * l.dv;
+-    try projection.matmul(set, stream, l.o, s.vn + lo * w * 2, w, out, s.mm_part, hi - lo, l.dims, w, true);
++    return fillOut(set, stream, l, s, lo, hi, out, true);
+ }
+ 
+ /// The block up to its out_proj (s.vn holds the expanded rows).
+diff --git a/zig/src/families/glm/cuda_exl3.zig b/zig/src/families/glm/cuda_exl3.zig
+index 8e53b3e..738a865 100644
+--- a/zig/src/families/glm/cuda_exl3.zig
++++ b/zig/src/families/glm/cuda_exl3.zig
+@@ -281,14 +281,14 @@ pub fn canAtomicSy(w: Experts, count: usize, dims: usize, width: usize, limit: f
+     return dims % 256 == 0 and width % 128 == 0 and common.prompt.canAtomicSy(layer(w, count, dims, width, limit));
+ }
+ 
+-pub fn runAtomicSy(k: *const Kernels, ek: *const experts.Kernels, stream: cuda.Stream, w: Experts, sc: Scratch, plan_buf: cuda.grouped.Plan, x: u64, x_stride: usize, picks: u64, wts: u64, slots: usize, rows: usize, count: usize, dims: usize, width: usize, limit: f32, sy: u64) !void {
++pub fn runAtomicSy(k: *const Kernels, ek: *const experts.Kernels, stream: cuda.Stream, w: Experts, sc: Scratch, plan_buf: cuda.grouped.Plan, x: u64, x_stride: usize, picks: u64, wts: u64, slots: usize, rows: usize, count: usize, dims: usize, width: usize, limit: f32, sy: u64, zero_sy: bool) !void {
+     if (slots != top_k + 1) return error.UnsupportedTopK;
+     const l = layer(w, count, dims, width, limit);
+     const scratch = try common.prompt.scratch(sc.picks, l, @min(rows, prompt_rows), slots);
+     var at: usize = 0;
+     while (at < rows) : (at += prompt_rows) {
+         const n: usize = @min(prompt_rows, rows - at);
+-        try k.prompt.runAtomicSy(k, ek.router, stream, l, x + at * x_stride * 2, x_stride, picks + at * slots * 4, wts + at * slots * 4, n, scratch, plan_buf, sy + at * dims * 4, count);
++        try k.prompt.runAtomicSy(k, ek.router, stream, l, x + at * x_stride * 2, x_stride, picks + at * slots * 4, wts + at * slots * 4, n, scratch, plan_buf, sy + at * dims * 4, count, zero_sy);
+     }
+ }
+ 
+diff --git a/zig/src/families/glm/cuda_forward.zig b/zig/src/families/glm/cuda_forward.zig
+index 981e947..03326ef 100644
+--- a/zig/src/families/glm/cuda_forward.zig
++++ b/zig/src/families/glm/cuda_forward.zig
+@@ -222,12 +222,21 @@ fn exl3AtomicSyOn() bool {
+         return f.postPreFrom(r, r.b.gathered, hc, norm, rows);
+     }
+ 
+-    fn postPreCombineAtomic(f: *const Forward, r: Rank, hc: weights.Hc, norm: glue.Norm, rows: usize) !void {
++    fn postPreBf16(f: *const Forward, r: Rank, hc: weights.Hc, norm: glue.Norm, rows: usize) !void {
+         const stamp = prof_mod.span(f.prof, f.stream, .glue);
+         defer stamp.end();
+         const c = &r.w.config;
+         const b = r.b;
+-        try glue.hcPostPreCombine(f.set(), f.stream, b.x, b.moe.ey, true, b.moe.sy, b.moe.wts, 0, b.post, b.comb, hc.fn_w, hc.base, hc.scale, norm, b.normed, b.xs, b.post, b.comb, b.hcpart, c.eps, c.hc_eps, c.sinkhorn, rows, c.hidden, c.hc);
++        try glue.hcPostPreBf16(f.set(), f.stream, b.x, b.gathered, b.post, b.comb, hc.fn_w, hc.base, hc.scale, norm, b.normed, b.xs, b.post, b.comb, b.hcpart, c.eps, c.hc_eps, c.sinkhorn, rows, c.hidden, c.hc);
++    }
++
++    fn postPreCombineAtomic(f: *const Forward, r: Rank, hc: weights.Hc, norm: glue.Norm, rows: usize, read_sy: bool) !void {
++        const stamp = prof_mod.span(f.prof, f.stream, .glue);
++        defer stamp.end();
++        const c = &r.w.config;
++        const b = r.b;
++        const sy: u64 = if (read_sy) b.moe.sy else 0;
++        try glue.hcPostPreCombine(f.set(), f.stream, b.x, b.moe.ey, true, sy, b.moe.wts, 0, b.post, b.comb, hc.fn_w, hc.base, hc.scale, norm, b.normed, b.xs, b.post, b.comb, b.hcpart, c.eps, c.hc_eps, c.sinkhorn, rows, c.hidden, c.hc);
+     }
+ 
+     fn postPreCombine(f: *const Forward, r: Rank, m: moe.Layer, hc: weights.Hc, norm: glue.Norm, rows: usize) !void {
+@@ -239,13 +248,17 @@ fn exl3AtomicSyOn() bool {
+         try glue.hcPostPreCombine(f.set(), f.stream, b.x, b.moe.ey, y_f32, b.moe.sy, b.moe.wts, m.top_k + 1, b.post, b.comb, hc.fn_w, hc.base, hc.scale, norm, b.normed, b.xs, b.post, b.comb, b.hcpart, c.eps, c.hc_eps, c.sinkhorn, rows, c.hidden, c.hc);
+     }
+ 
+-    fn postCombine(f: *const Forward, r: Rank, m: moe.Layer, rows: usize) !void {
++    fn postCombineAt(f: *const Forward, r: Rank, m: moe.Layer, x_in: u64, x_out: u64, rows: usize) !void {
+         const stamp = prof_mod.span(f.prof, f.stream, .glue);
+         defer stamp.end();
+         const c = &r.w.config;
+         const b = r.b;
+         const y_f32 = !b.prefill or m.exl3 != null;
+-        try glue.combineHcPost(f.set(), f.stream, b.moe.ey, y_f32, b.moe.sy, b.moe.wts, b.x, b.x, b.post, b.comb, rows, c.hidden, m.top_k + 1);
++        try glue.combineHcPost(f.set(), f.stream, b.moe.ey, y_f32, b.moe.sy, b.moe.wts, x_in, x_out, b.post, b.comb, rows, c.hidden, m.top_k + 1);
++    }
++
++    fn postCombine(f: *const Forward, r: Rank, m: moe.Layer, rows: usize) !void {
++        return f.postCombineAt(r, m, r.b.x, r.b.x, rows);
+     }
+ 
+     fn postFrom(f: *const Forward, r: Rank, g: u64, rows: usize) !void {
+@@ -261,6 +274,10 @@ fn exl3AtomicSyOn() bool {
+ 
+     /// forward._mixer: the layer's KDA or DSA block on b.normed; `li`/`di`: its index among loaded KDA / DSA layers.
+     pub fn mixer(f: *const Forward, r: Rank, l: weights.Layer, li: usize, di: usize, rows: usize, nch: usize, out: ?u64) !void {
++        return f.mixerOut(r, l, li, di, rows, nch, out, true);
++    }
++
++    fn mixerOut(f: *const Forward, r: Rank, l: weights.Layer, li: usize, di: usize, rows: usize, nch: usize, out: ?u64, wide: bool) !void {
+         const c = &r.w.config;
+         const b = r.b;
+         const st = r.st;
+@@ -300,13 +317,13 @@ fn exl3AtomicSyOn() bool {
+                     try kda_block.bodyProfile(f.set(), &f.m.kda, f.stream, k, s, b.normed, c.hidden, rows, conv, st.recAt(cur, li), !b.prefill and f.kda_wide, b.prefill, f.prof, o_site);
+                     if (b.prefill) st.cur[li] = 1 - cur; // a prompt chunk keeps every row: the layer commits now
+                 }
+-                if (out) |o| try kda_block.fill(f.set(), f.stream, k, s, 0, rows, o);
++                if (out) |o| try kda_block.fillOut(f.set(), f.stream, k, s, 0, rows, o, wide);
+             },
+             .mla => |a| {
+                 const k: dsa_block.Kernels = .{ .set = f.set(), .ops = f.m.ops(), .prof = f.prof, .split = f.indexSplit(r) };
+                 // TF_GLM_KV_SHARD: one rank holds this sequence's latent rows, so it attends for both ranks' heads
+                 if (kv_attn.wanted(f, r)) try kv_attn.single(f, r, a, di, rows, nch, k) else try dsa_block.body(k, f.stream, a, st.caches[di], b.dsa, b.normed, c.hidden, rows, st.pos_dev, st.pos, nch, b.part_rows);
+-                if (out) |o| try dsa_block.fill(f.set(), f.stream, a, b.dsa, 0, rows, o);
++                if (out) |o| try dsa_block.fillOut(f.set(), f.stream, a, b.dsa, 0, rows, o, wide);
+             },
+         }
+     }
+@@ -322,6 +339,10 @@ fn exl3AtomicSyOn() bool {
+ 
+     /// forward._ffn: the dense MLP or MoE block on b.normed into this rank's slot.
+     pub fn ffn(f: *const Forward, r: Rank, l: weights.Layer, rows: usize, out: ?u64) !void {
++        return f.ffnOut(r, l, rows, out, true);
++    }
++
++    fn ffnOut(f: *const Forward, r: Rank, l: weights.Layer, rows: usize, out: ?u64, wide: bool) !void {
+         const stamp = prof_mod.span(f.prof, f.stream, .ffn);
+         defer stamp.end();
+         const c = &r.w.config;
+@@ -329,7 +350,7 @@ fn exl3AtomicSyOn() bool {
+         switch (l.ffn) {
+             .dense => |m| {
+                 try mlp.body(f.mlpKernels(), f.stream, m, b.dense, b.normed, c.hidden, rows, b.prefill);
+-                if (out) |o| try mlp.fill(f.mlpKernels(), f.stream, m, b.dense, 0, rows, b.prefill, o);
++                if (out) |o| try mlp.fillOut(f.mlpKernels(), f.stream, m, b.dense, 0, rows, b.prefill, o, wide);
+             },
+             .moe => |m| {
+                 try moe.body(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, rows, b.prefill);
+@@ -491,6 +512,7 @@ fn exl3AtomicSyOn() bool {
+         const c = &f.ranks[0].w.config;
+         const pf = f.prefetch();
+         const fuse_hc = f.ranks.len == 1 and f.ranks[0].w.share.world == 1 and R >= 64 and c.hidden == 4096 and c.hc == 4;
++        const bf16_g = fuse_hc and R >= 128 and f.ranks[0].segs.len == 0 and glue.hcMmaOn();
+         var li: usize = 0;
+         var di: usize = 0;
+         const layers = f.ranks[0].w.layers;
+@@ -503,7 +525,7 @@ fn exl3AtomicSyOn() bool {
+             for (f.ranks) |r| {
+                 const l = r.w.layers[j];
+                 if (!fuse_hc) try f.pre(r, l.attn_hc, l.in_norm, R);
+-                if (r.segs.len > 0) try shared.mixer(f, r, l, li, di, R, slot(r, R)) else try f.mixer(r, l, li, di, R, @min(latent.chunksFor(r.st.pos + R), r.b.nch), slot(r, R));
++                if (r.segs.len > 0) try shared.mixer(f, r, l, li, di, R, slot(r, R)) else try f.mixerOut(r, l, li, di, R, @min(latent.chunksFor(r.st.pos + R), r.b.nch), slot(r, R), !bf16_g);
+             }
+             if (f.prof) |p| p.mark(f.stream, if (layers[j].mixer == .kda) .kda else .mla);
+             if (pf) |p| if (f.ranks[0].w.share.world > 1 or R <= l2pfRmax()) try p.fork(f.stream, j, .f);
+@@ -512,20 +534,30 @@ fn exl3AtomicSyOn() bool {
+             prof_mod.context(f.prof, j, null, .ffn);
+             const fuse_moe_hc = fuse_hc and j + 1 < layers.len and layers[j].ffn == .moe;
+             const atomic_moe_sy = fuse_moe_hc and R >= 128 and moe.canAtomicSy(layers[j].ffn.moe) and exl3AtomicSyOn();
++            const shared_to_ey = atomic_moe_sy and moe.canSharedToEyI32(f.moeKernels(), layers[j].ffn.moe, R);
++            const dense_bf16_g = bf16_g and j + 1 < layers.len and layers[j].ffn == .dense;
+             const fuse_dec_combine = !fuse_hc and f.ranks.len == 1 and f.ranks[0].w.share.world == 1 and layers[j].ffn == .moe and c.hc == 4;
+             for (f.ranks) |r| {
+                 const l = r.w.layers[j];
+-                if (fuse_hc) {
++                if (bf16_g) {
++                    try f.postPreBf16(r, l.ffn_hc, l.post_norm, R);
++                } else if (fuse_hc) {
+                     try f.postPre(r, l.ffn_hc, l.post_norm, R);
+                 } else {
+                     try f.post(r, R);
+                     try f.pre(r, l.ffn_hc, l.post_norm, R);
+                 }
+-                if (atomic_moe_sy) {
++                if (shared_to_ey) {
++                    const stamp = prof_mod.span(f.prof, f.stream, .ffn);
++                    defer stamp.end();
++                    const m = l.ffn.moe;
++                    try moe.fillSharedToEyI32(f.moeKernels(), f.stream, m, r.b.moe, r.b.normed, c.hidden, 0, R);
++                    try moe.bodyAtomicSy(f.moeKernels(), f.stream, m, r.b.moe, r.b.normed, c.hidden, R, false);
++                } else if (atomic_moe_sy) {
+                     const stamp = prof_mod.span(f.prof, f.stream, .ffn);
+                     defer stamp.end();
+                     const m = l.ffn.moe;
+-                    try moe.bodyAtomicSy(f.moeKernels(), f.stream, m, r.b.moe, r.b.normed, c.hidden, R);
++                    try moe.bodyAtomicSy(f.moeKernels(), f.stream, m, r.b.moe, r.b.normed, c.hidden, R, true);
+                     try moe.fillShared(f.moeKernels(), f.stream, m, r.b.moe, r.b.normed, c.hidden, 0, R);
+                 } else if (fuse_moe_hc or fuse_dec_combine) {
+                     const stamp = prof_mod.span(f.prof, f.stream, .ffn);
+@@ -534,18 +566,20 @@ fn exl3AtomicSyOn() bool {
+                     try moe.body(f.moeKernels(), f.stream, m, r.b.moe, r.b.normed, c.hidden, R, r.b.prefill);
+                     try moe.fillShared(f.moeKernels(), f.stream, m, r.b.moe, r.b.normed, c.hidden, 0, R);
+                 } else {
+-                    try f.ffn(r, l, R, slot(r, R));
++                    try f.ffnOut(r, l, R, slot(r, R), !dense_bf16_g);
+                 }
+             }
+             if (f.prof) |p| p.mark(f.stream, if (layers[j].ffn == .dense) .dense else .shared); // MoE: its fill
+             if (pf) |p| try p.fork(f.stream, j, .n);
+             try f.resolve(R);
+             if (atomic_moe_sy) {
+-                try f.postPreCombineAtomic(f.ranks[0], layers[j + 1].attn_hc, layers[j + 1].in_norm, R);
++                try f.postPreCombineAtomic(f.ranks[0], layers[j + 1].attn_hc, layers[j + 1].in_norm, R, !shared_to_ey);
+             } else if (fuse_moe_hc) {
+                 try f.postPreCombine(f.ranks[0], layers[j].ffn.moe, layers[j + 1].attn_hc, layers[j + 1].in_norm, R);
+             } else if (fuse_dec_combine) {
+                 try f.postCombine(f.ranks[0], layers[j].ffn.moe, R);
++            } else if (dense_bf16_g) {
++                try f.postPreBf16(f.ranks[0], layers[j + 1].attn_hc, layers[j + 1].in_norm, R);
+             } else if (fuse_hc and j + 1 < layers.len) {
+                 try f.postPre(f.ranks[0], layers[j + 1].attn_hc, layers[j + 1].in_norm, R);
+             } else {
+diff --git a/zig/src/families/glm/cuda_glue.zig b/zig/src/families/glm/cuda_glue.zig
+index 203c24f..7d98409 100644
+--- a/zig/src/families/glm/cuda_glue.zig
++++ b/zig/src/families/glm/cuda_glue.zig
+@@ -35,6 +35,7 @@ pub const Kernels = struct {
+     hc_post_partial: cuda.Function,
+     hc_post_partial_combine: cuda.Function,
+     hc_post_partial_mma: cuda.Function,
++    hc_post_partial_mma_bf16: cuda.Function,
+     hc_post_partial_combine_mma: cuda.Function,
+     combine: cuda.Function,
+     combine_shared: cuda.Function,
+@@ -51,6 +52,7 @@ pub const Kernels = struct {
+     topk: cuda.Function,
+     router_tile: cuda.Function,
+     router_tile_sk1: cuda.Function,
++    router_wsk8: cuda.Function,
+     hc_partial: cuda.Function,
+     hc_partial8: cuda.Function,
+     hc_partial_dec: cuda.Function,
+@@ -85,6 +87,8 @@ pub const Kernels = struct {
+     chunks_32_fp8: cuda.Function,
+     chunks_16_fp8_paged: cuda.Function,
+     chunks_32_fp8_paged: cuda.Function,
++    chunks_16_fp8_paged_sp: cuda.Function,
++    chunks_32_fp8_paged_sp: cuda.Function,
+     chunks_64_fp8_paged: cuda.Function,
+     chunks_64_fp8_paged_direct: cuda.Function,
+     merge: cuda.Function,
+@@ -101,6 +105,8 @@ pub const Kernels = struct {
+         try k.chunks_32_fp8.allowDynamicShared(chunksSmemFp8(32));
+         try k.chunks_16_fp8_paged.allowDynamicShared(chunksSmemFp8(16));
+         try k.chunks_32_fp8_paged.allowDynamicShared(chunksSmemFp8(32));
++        try k.chunks_16_fp8_paged_sp.allowDynamicShared(chunksSmemFp8Kt16(16));
++        try k.chunks_32_fp8_paged_sp.allowDynamicShared(chunksSmemFp8Kt16(32));
+         try k.chunks_64_fp8_paged.allowDynamicShared(chunks64_fp8_smem);
+         try k.chunks_64_fp8_paged_direct.allowDynamicShared(chunks64_fp8_smem);
+         return k;
+@@ -195,6 +201,11 @@ pub fn chunksSmem(comptime hb: u32) u32 {
+ pub fn chunksSmemFp8(comptime hb: u32) u32 {
+     return (hb * 512 + 32 * 512 + hb * 32) * 2 + (hb * 4 + 2 * hb) * 4;
+ }
++/// Async KT=16 packed-FP8 paged small-row MLA (HB=16 -> 44,352 B = 2 CTAs/SM; HB=32 -> 59,712 B).
++pub fn chunksSmemFp8Kt16(comptime hb: u32) u32 {
++    const qkp: u32 = if (hb == 16) 3 * 16 * 16 else 32 * 16;
++    return (hb * 512 + 16 * 512) * 2 + 16 * 512 + (qkp + hb * 2 + hb * 2 + 16) * 4;
++}
+ /// 64-head FP8 paged MLA chunk/direct kernels (KT=16, 512 threads, async FP8 prefetch, ps aliased with qkp): 95,296 B.
+ pub const chunks64_fp8_smem: u32 = (64 * 512 + 16 * 512) * 2 + 16 * 512 + (64 * 16 + 64 * 2 + 2 * 64 + 16) * 4;
+ 
+@@ -213,6 +224,11 @@ pub fn router(set: Set, stream: cuda.Stream, x: u64, x_stride: usize, w: u64, ou
+         inline for (.{ x, w, out, i64of(m), i64of(x_stride), i64of(d), i64of(ne) }) |v| a.add(v);
+         return cuda_pdl.launch(set.glue.router_tile_sk1, .{ .grid = .{ .x = cdiv(m, 64), .y = cdiv(ne, 32), .z = 1 }, .block = .{ .x = 128 }, .shared = router_tile_smem }, stream, &a);
+     }
++    if (m <= 16 and ne % 8 == 0 and d % (router_ks * 64) == 0) {
++        var a: cuda.Args = .{};
++        inline for (.{ x, w, out, i64of(m), i64of(x_stride), i64of(d), i64of(ne) }) |v| a.add(v);
++        return cuda_pdl.launch(set.glue.router_wsk8, .{ .grid = .{ .x = cdiv(ne, 8), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, stream, &a);
++    }
+     var a: cuda.Args = .{};
+     inline for (.{ x, w, part, i64of(m), i64of(x_stride), i64of(d), i64of(ne), @as(c_int, router_ks) }) |v| a.add(v);
+     try cuda_pdl.launch(set.glue.router_tile, .{ .grid = .{ .x = cdiv(m, 64), .y = cdiv(ne, 32), .z = router_ks }, .block = .{ .x = 128 }, .shared = router_tile_smem }, stream, &a);
+@@ -254,8 +270,8 @@ pub fn hcPre(set: Set, stream: cuda.Stream, x: u64, fn_w: u64, base: u64, scale:
+     if (d != 4096 or s != 4) return error.HcShape;
+     var a: cuda.Args = .{};
+     inline for (.{ x, fn_w, part, i64of(s * d), @as(c_int, hc_blocks) }) |v| a.add(v);
+-    // Decode windows: rows in [4..16] read fn once on 48 CTAs (grid 16x3); rows < 4 stay on hc_partial8 (bit-identical).
+-    if (rows >= 4 and rows <= 16) {
++    // Decode windows: rows in [1..32] read fn once on 48 CTAs (grid 16x3), 100% bit-identical to hc_partial8.
++    if (rows >= 1 and rows <= 32) {
+         a.add(cint(rows));
+         try cuda_pdl.launch(set.glue.hc_partial_dec, .{ .grid = .{ .x = hc_blocks, .y = 3 }, .block = .{ .x = 1024 } }, stream, &a);
+     } else if (rows < 64) {
+@@ -274,7 +290,7 @@ pub fn hcPre(set: Set, stream: cuda.Stream, x: u64, fn_w: u64, base: u64, scale:
+ }
+ 
+ var hc_mma_state: std.atomic.Value(u8) = .init(0); // 0=unchecked, 1=off, 2=on
+-fn hcMmaOn() bool {
++pub fn hcMmaOn() bool {
+     const v = hc_mma_state.load(.monotonic);
+     if (v != 0) return v == 2;
+     const on = if (std.c.getenv("TF_GLM_HC_MMA")) |s| s[0] != '0' else true;
+@@ -315,7 +331,35 @@ pub fn hcPostPre(set: Set, stream: cuda.Stream, x: u64, g: u64, prev_post: u64,
+     }
+ }
+ 
+-/// Fused combineShared + hc_post + hc_pre for TP=1 MoE prefill: 384-row L2-hot strips keep xout hot in GB10 L2.
++/// Fused hc_post + hc_pre for TP=1 prefill with BF16 branch `g` (bit-identical: hc_post rounds g via rbf before FMA).
++pub fn hcPostPreBf16(set: Set, stream: cuda.Stream, x: u64, g: u64, prev_post: u64, prev_comb: u64, fn_w: u64, base: u64, scale: u64, norm: Norm, out: u64, xs: u64, post: u64, comb: u64, part: u64, eps: f32, hc_eps: f32, iters: usize, rows: usize, d: usize, s: usize) !void {
++    if (d != 4096 or s != 4) return error.HcShape;
++    const f, const w = switch (norm) {
++        .bf16 => |p| .{ set.glue.hc_finish, p },
++        .f32 => |p| .{ set.glue.hc_finish_f32w, p },
++    };
++    const strip: usize = if (rows > 256) 256 else rows;
++    var r0: usize = 0;
++    while (r0 < rows) : (r0 += strip) {
++        const nr = @min(strip, rows - r0);
++        const xr = x + r0 * s * d * 2;
++        const gr = g + r0 * d * 2;
++        const ppr = prev_post + r0 * s * 4;
++        const pcr = prev_comb + r0 * s * s * 4;
++        const or_ = out + r0 * d * 2;
++        const xsr = if (xs != 0) xs + r0 * (d / 64) * 4 else 0;
++        const pr = post + r0 * s * 4;
++        const cr = comb + r0 * s * s * 4;
++        var a: cuda.Args = .{};
++        inline for (.{ xr, xr, gr, ppr, pcr, fn_w, part, i64of(d), i64of(nr) }) |v| a.add(v);
++        try cuda_pdl.launch(set.glue.hc_post_partial_mma_bf16, .{ .grid = .{ .x = 4, .y = cdiv(nr, 16) }, .block = .{ .x = 256 } }, stream, &a);
++        var b: cuda.Args = .{};
++        inline for (.{ xr, part, base, scale, w, or_, xsr, pr, cr, eps, hc_eps, @as(c_int, hc_blocks), cint(iters) }) |v| b.add(v);
++        try cuda_pdl.launch(f, .{ .grid = .{ .x = @intCast(nr) }, .block = .{ .x = 256 } }, stream, &b);
++    }
++}
++
++/// Fused combineShared + hc_post + hc_pre for TP=1 MoE prefill: 256-row L2-hot strips keep xout hot in GB10 L2.
+ pub fn hcPostPreCombine(set: Set, stream: cuda.Stream, x: u64, ey: u64, y_f32: bool, sy: u64, wts: u64, slots: usize, prev_post: u64, prev_comb: u64, fn_w: u64, base: u64, scale: u64, norm: Norm, out: u64, xs: u64, post: u64, comb: u64, part: u64, eps: f32, hc_eps: f32, iters: usize, rows: usize, d: usize, s: usize) !void {
+     if (d != 4096 or s != 4) return error.HcShape;
+     const f, const w = switch (norm) {
+@@ -330,7 +374,7 @@ pub fn hcPostPreCombine(set: Set, stream: cuda.Stream, x: u64, ey: u64, y_f32: b
+         const nr = @min(strip, rows - r0);
+         const xr = x + r0 * s * d * 2;
+         const eyr = ey + r0 * (if (slots == 0) @as(usize, 1) else slots) * d * ey_eb;
+-        const syr = sy + r0 * d * 4;
++        const syr = if (sy != 0) sy + r0 * d * 4 else 0;
+         const wtsr = wts + r0 * slots * 4;
+         const ppr = prev_post + r0 * s * 4;
+         const pcr = prev_comb + r0 * s * s * 4;
+diff --git a/zig/src/families/glm/cuda_kda_block.zig b/zig/src/families/glm/cuda_kda_block.zig
+index e3fba73..ee63e0d 100644
+--- a/zig/src/families/glm/cuda_kda_block.zig
++++ b/zig/src/families/glm/cuda_kda_block.zig
+@@ -70,10 +70,15 @@ pub fn block(set: glue.Set, ks: *const kda.Kernels, stream: cuda.Stream, l: Laye
+     try fill(set, stream, l, s, 0, rows, out);
+ }
+ 
++/// forward.out_proj's fill for the KDA block: o_proj of rows lo..hi (s.saves.out) into out [hi - lo][dims] (fp32 if wide, else bf16).
++pub fn fillOut(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, lo: usize, hi: usize, out: u64, wide: bool) !void {
++    const n = l.heads * kda.dk;
++    try projection.matmul(set, stream, l.o, s.saves.out + lo * n * 2, n, out, s.mm_part, hi - lo, l.dims, n, wide);
++}
++
+ /// forward.out_proj's fill for the KDA block: o_proj of rows lo..hi (s.saves.out) into out [hi - lo][dims] fp32.
+ pub fn fill(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, lo: usize, hi: usize, out: u64) !void {
+-    const n = l.heads * kda.dk;
+-    try projection.matmul(set, stream, l.o, s.saves.out + lo * n * 2, n, out, s.mm_part, hi - lo, l.dims, n, true);
++    return fillOut(set, stream, l, s, lo, hi, out, true);
+ }
+ 
+ /// The block up to its out_proj: the projections, the chain, and a prompt chunk's conv window commit.
+diff --git a/zig/src/families/glm/cuda_mlp.zig b/zig/src/families/glm/cuda_mlp.zig
+index 7b04c02..eb31505 100644
+--- a/zig/src/families/glm/cuda_mlp.zig
++++ b/zig/src/families/glm/cuda_mlp.zig
+@@ -39,15 +39,20 @@ pub fn block(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_st
+     try fill(k, stream, l, s, 0, rows, prompt, out);
+ }
+ 
+-/// forward.out_proj's fill for the dense MLP: down of rows lo..hi (s.act) into out [hi - lo][dims] fp32.
+-pub fn fill(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, lo: usize, hi: usize, prompt: bool, out: u64) !void {
++/// forward.out_proj's fill for the dense MLP: down of rows lo..hi (s.act) into out [hi - lo][dims] (fp32 if wide, else bf16).
++pub fn fillOut(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, lo: usize, hi: usize, prompt: bool, out: u64, wide: bool) !void {
+     switch (l.w) {
+-        .nvfp4 => |w| try mm(k, stream, w.down, s.act + lo * l.width * 2, l.width, hi - lo, out, true, prompt),
+-        .bf16 => |w| try b16.matmul(k.set, stream, s.act + lo * l.width * 2, l.width, w.down, out, s.mm_part, hi - lo, l.dims, l.width, true),
+-        .mxfp8 => |w| try projection.matmul(k.set, stream, .{ .mxfp8 = w.down }, s.act + lo * l.width * 2, l.width, out, s.mm_part, hi - lo, l.dims, l.width, true),
++        .nvfp4 => |w| try mm(k, stream, w.down, s.act + lo * l.width * 2, l.width, hi - lo, out, wide, prompt),
++        .bf16 => |w| try b16.matmul(k.set, stream, s.act + lo * l.width * 2, l.width, w.down, out, s.mm_part, hi - lo, l.dims, l.width, wide),
++        .mxfp8 => |w| try projection.matmul(k.set, stream, .{ .mxfp8 = w.down }, s.act + lo * l.width * 2, l.width, out, s.mm_part, hi - lo, l.dims, l.width, wide),
+     }
+ }
+ 
++/// forward.out_proj's fill for the dense MLP: down of rows lo..hi (s.act) into out [hi - lo][dims] fp32.
++pub fn fill(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, lo: usize, hi: usize, prompt: bool, out: u64) !void {
++    return fillOut(k, stream, l, s, lo, hi, prompt, out, true);
++}
++
+ /// The block up to its down projection: [gate | up] and SwiGLU into s.act.
+ pub fn body(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, rows: usize, prompt: bool) !void {
+     const w = l.width;
+diff --git a/zig/src/families/glm/cuda_mm.zig b/zig/src/families/glm/cuda_mm.zig
+index ace785d..f738c49 100644
+--- a/zig/src/families/glm/cuda_mm.zig
++++ b/zig/src/families/glm/cuda_mm.zig
+@@ -183,6 +183,31 @@ pub fn matmul(k: *const Kernels, s: cuda.Stream, x: u64, ldx: usize, w: Tiled, o
+     }
+ }
+ 
++/// Prompt 8-bit matmul writing Q16-scaled int32 directly into `out` (for fused shared_down + atomic routed MoE prefill).
++pub fn matmulQ16(k: *const Kernels, s: cuda.Stream, x: u64, ldx: usize, w: Tiled, out: u64, part: u64, m: usize) !void {
++    if (w.bits != 8 or w.k % 64 != 0 or w.n % 8 != 0 or x % 16 != 0 or ldx % 8 != 0) return error.BadShape;
++    const strip_m: usize = @max(@as(usize, 64), ((16 * 1024 * 1024) / (w.k * 2)) & ~@as(usize, 63));
++    const cb128: u32 = @intCast((w.n + 127) / 128);
++    var s0: usize = 0;
++    while (s0 < m) : (s0 += strip_m) {
++        const nr = @min(strip_m, m - s0);
++        const rb64: u32 = @intCast((nr + 63) / 64);
++        var sa: cuda.Args = .{};
++        sa.add(x + s0 * ldx * 2);
++        sa.add(@as(c_longlong, @intCast(ldx)));
++        sa.add(w.w);
++        sa.add(w.s);
++        sa.add(out + s0 * w.n * 4);
++        sa.add(part);
++        sa.add(@as(c_int, 2)); // f32 == 2 -> Q16 int32 epilogue
++        sa.add(@as(c_int, @intCast(nr)));
++        sa.add(@as(c_int, @intCast(w.n)));
++        sa.add(@as(c_int, @intCast(w.k)));
++        sa.add(@as(c_int, 1));
++        try cuda.launch.launch(k.prompt8_64x128, .{ .grid = .{ .x = rb64, .y = cb128 }, .block = .{ .x = 256 }, .shared = prompt8_64x128_smem, .pdl = k.pdl }, s, &sa);
++    }
++}
++
+ /// Packed rows (cuda_qpack's) and fp16 scales [n][k / 64] at `src`, `ss` tiled into `dst`, `ds` (`bits` 4/6/8).
+ pub fn tilePacked(k: *const Kernels, s: cuda.Stream, bits: u8, src: u64, ss: u64, dst: u64, ds: u64, n: usize, kk: usize) !void {
+     const wi = try widthIndex(bits);
+diff --git a/zig/src/families/glm/cuda_moe.zig b/zig/src/families/glm/cuda_moe.zig
+index cbecb6a..f683d5b 100644
+--- a/zig/src/families/glm/cuda_moe.zig
++++ b/zig/src/families/glm/cuda_moe.zig
+@@ -57,7 +57,7 @@ pub fn canAtomicSy(l: Layer) bool {
+ }
+ 
+ /// Prefill MoE body accumulating weighted routed outputs into int32 fixed-point `s.ey[rows, D]` (100% bit-deterministic).
+-pub fn bodyAtomicSy(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, rows: usize) !void {
++pub fn bodyAtomicSy(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, rows: usize, zero_ey: bool) !void {
+     const d = l.routed.dims;
+     const slots = l.top_k + 1;
+     var stamp = prof_mod.span(k.prof, stream, .router);
+@@ -68,7 +68,7 @@ pub fn bodyAtomicSy(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u6
+     defer stamp.end();
+     if (k.prof) |p| p.mark(stream, .router);
+     defer if (k.prof) |p| p.mark(stream, .routed);
+-    return exl3.runAtomicSy(k.exl3, k.experts, stream, l.exl3.?, s.x3, s.plan, x, x_stride, s.pick, s.wts, slots, rows, l.count, d, l.routed.width, l.routed.limit, s.ey);
++    return exl3.runAtomicSy(k.exl3, k.experts, stream, l.exl3.?, s.x3, s.plan, x, x_stride, s.pick, s.wts, slots, rows, l.count, d, l.routed.width, l.routed.limit, s.ey, zero_ey);
+ }
+ 
+ /// The block up to its fill: the router, the top-k pick, the plan and the routed experts into the slot rows.
+@@ -91,6 +91,22 @@ pub fn body(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_str
+     try experts.run(k.experts, stream, if (prompt) .down else .down_f32, l.routed, plan, s.eact, l.routed.width, rows, s.ey, shared_id);
+ }
+ 
++/// Whether shared_down can write Q16 int32 directly into `s.ey` before atomic routed accumulation (eliminates memset + sy).
++pub fn canSharedToEyI32(k: Kernels, l: Layer, rows: usize) bool {
++    return projection.canMatmulQ16(k.set, l.shared_down, rows, l.routed.dims, l.shared);
++}
++
++/// Shared expert writing Q16 int32 directly into `s.ey[lo..hi]` so `bodyAtomicSy(..., zero_ey=false)` adds routed outputs in place.
++pub fn fillSharedToEyI32(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, lo: usize, hi: usize) !void {
++    const stamp = prof_mod.span(k.prof, stream, .shared_expert);
++    defer stamp.end();
++    const d = l.routed.dims;
++    const n = hi - lo;
++    try projection.matmul(k.set, stream, l.shared_gu, x + lo * x_stride * 2, x_stride, s.sgu + lo * 2 * l.shared * 2, s.mm_part, n, 2 * l.shared, d, false);
++    try glue.swiglu(k.set, stream, s.sgu + lo * 2 * l.shared * 2, s.sact + lo * l.shared * 2, s.sxs + lo * (l.shared / 64) * 4, l.routed.limit, n, l.shared);
++    try projection.matmulQ16(k.set, stream, l.shared_down, s.sact + lo * l.shared * 2, l.shared, s.ey + lo * d * 4, s.mm_part, n, d, l.shared);
++}
++
+ /// Shared expert into s.sy[lo..hi] without combining into out (for fused combine + hc_post_partial).
+ pub fn fillShared(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, lo: usize, hi: usize) !void {
+     const stamp = prof_mod.span(k.prof, stream, .shared_expert);
+diff --git a/zig/src/families/glm/cuda_proj.zig b/zig/src/families/glm/cuda_proj.zig
+index 7c16322..bf90a7f 100644
+--- a/zig/src/families/glm/cuda_proj.zig
++++ b/zig/src/families/glm/cuda_proj.zig
+@@ -24,6 +24,20 @@ pub fn matmul(set: glue.Set, stream: cuda.Stream, w: Proj, x: u64, x_stride: usi
+     }
+ }
+ 
++pub fn canMatmulQ16(set: glue.Set, w: Proj, m: usize, n: usize, k: usize) bool {
++    return switch (w) {
++        .bf16 => |p| b16.canMatmulQ16(set, p, m, n, k),
++        else => false,
++    };
++}
++
++pub fn matmulQ16(set: glue.Set, stream: cuda.Stream, w: Proj, x: u64, x_stride: usize, out: u64, part: u64, m: usize, n: usize, k: usize) !void {
++    return switch (w) {
++        .bf16 => |p| b16.matmulQ16(set, stream, x, x_stride, p, out, part, m, n, k),
++        else => error.BadShape,
++    };
++}
++
+ /// error.SlicePartialsNotHeld when `matmul` would refuse `w` on `lane` at some row count: the loader's check.
+ pub fn fits(lane: *const cuda.qmmf.Lane, w: cuda.qmmf.Weight) error{SlicePartialsNotHeld}!void {
+     // one row stands for all: under qmmf.fused_rows the plan is the same for every row count, and over it none reduces
+-- 
+2.43.0
+

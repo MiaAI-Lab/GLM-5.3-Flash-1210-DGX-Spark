@@ -1,0 +1,196 @@
+From 770b480b04b561e61a474fa787762159dceba710 Mon Sep 17 00:00:00 2001
+From: Antigravity <antigravity@local>
+Date: Mon, 7 Dec 2026 03:28:13 +0200
+Subject: [PATCH 28/32] glm-cuda: vectorized bf16 sampler, zero-PROB fast path,
+ and batched tf_draw_rows
+
+---
+ zig/kernels/cuda/sample.cu            | 70 ++++++++++++++++++++++-----
+ zig/src/families/glm/cuda_sampler.zig | 50 +++++++++----------
+ 2 files changed, 84 insertions(+), 36 deletions(-)
+
+diff --git a/zig/kernels/cuda/sample.cu b/zig/kernels/cuda/sample.cu
+index 64192ad..10f4869 100644
+--- a/zig/kernels/cuda/sample.cu
++++ b/zig/kernels/cuda/sample.cu
+@@ -123,7 +123,19 @@ __device__ __forceinline__ float group_sum(float x, const Row& r, Shared& s) {
+ 
+ __device__ __forceinline__ float row_max(const Row& r, Shared& s) {
+     float lm = -INFINITY;
+-    for (unsigned i = r.t; i < r.V; i += TG) lm = fmaxf(lm, r.v(i));
++    if ((reinterpret_cast<uintptr_t>(r.L) & 15u) == 0u) {
++        const unsigned V8 = r.V >> 3;
++        const uint4* L4 = reinterpret_cast<const uint4*>(r.L);
++        for (unsigned i = r.t; i < V8; i += TG) {
++            const uint4 v4 = L4[i];
++            const __nv_bfloat16* h = reinterpret_cast<const __nv_bfloat16*>(&v4);
++#pragma unroll
++            for (int j = 0; j < 8; ++j) lm = fmaxf(lm, __bfloat162float(h[j]) * r.inv_t);
++        }
++        for (unsigned i = (V8 << 3) + r.t; i < r.V; i += TG) lm = fmaxf(lm, r.v(i));
++    } else {
++        for (unsigned i = r.t; i < r.V; i += TG) lm = fmaxf(lm, r.v(i));
++    }
+     lm = warp_max(lm);
+     if (r.lane == 0) s.fsh[r.sg] = lm;
+     __syncthreads();
+@@ -447,16 +459,52 @@ __device__ void race(const Row& r, float lo, Mark top, Mark cut, unsigned long l
+                      unsigned* TOK, Shared& s) {
+     float bs = -INFINITY;
+     unsigned bk = 0u, bi = 0xFFFFFFFFu;
+-    for (unsigned i = r.t; i < r.V; i += TG) {
+-        const float v = r.v(i);
+-        if (!(v >= lo)) continue;
+-        const unsigned k = key(v);
+-        if (!at_or_before(k, i, top) || !at_or_before(k, i, cut)) continue;
+-        const float score = v - logf(-logf(race_uniform(seed, position, MAP ? static_cast<unsigned>(IDS[i]) : i)));
+-        if (beats(score, k, i, bs, bk, bi)) {
+-            bs = score;
+-            bk = k;
+-            bi = i;
++    if ((reinterpret_cast<uintptr_t>(r.L) & 15u) == 0u) {
++        const unsigned V8 = r.V >> 3;
++        const uint4* L4 = reinterpret_cast<const uint4*>(r.L);
++        for (unsigned idx = r.t; idx < V8; idx += TG) {
++            const uint4 v4 = L4[idx];
++            const __nv_bfloat16* h = reinterpret_cast<const __nv_bfloat16*>(&v4);
++            const unsigned base = idx << 3;
++#pragma unroll
++            for (unsigned j = 0; j < 8; ++j) {
++                const float v = __bfloat162float(h[j]) * r.inv_t;
++                if (!(v >= lo)) continue;
++                const unsigned i = base + j;
++                const unsigned k = key(v);
++                if (!at_or_before(k, i, top) || !at_or_before(k, i, cut)) continue;
++                const float score = v - logf(-logf(race_uniform(seed, position, MAP ? static_cast<unsigned>(IDS[i]) : i)));
++                if (beats(score, k, i, bs, bk, bi)) {
++                    bs = score;
++                    bk = k;
++                    bi = i;
++                }
++            }
++        }
++        for (unsigned i = (V8 << 3) + r.t; i < r.V; i += TG) {
++            const float v = r.v(i);
++            if (!(v >= lo)) continue;
++            const unsigned k = key(v);
++            if (!at_or_before(k, i, top) || !at_or_before(k, i, cut)) continue;
++            const float score = v - logf(-logf(race_uniform(seed, position, MAP ? static_cast<unsigned>(IDS[i]) : i)));
++            if (beats(score, k, i, bs, bk, bi)) {
++                bs = score;
++                bk = k;
++                bi = i;
++            }
++        }
++    } else {
++        for (unsigned i = r.t; i < r.V; i += TG) {
++            const float v = r.v(i);
++            if (!(v >= lo)) continue;
++            const unsigned k = key(v);
++            if (!at_or_before(k, i, top) || !at_or_before(k, i, cut)) continue;
++            const float score = v - logf(-logf(race_uniform(seed, position, MAP ? static_cast<unsigned>(IDS[i]) : i)));
++            if (beats(score, k, i, bs, bk, bi)) {
++                bs = score;
++                bk = k;
++                bi = i;
++            }
+         }
+     }
+ #pragma unroll
+diff --git a/zig/src/families/glm/cuda_sampler.zig b/zig/src/families/glm/cuda_sampler.zig
+index e5ed3d4..bca6334 100644
+--- a/zig/src/families/glm/cuda_sampler.zig
++++ b/zig/src/families/glm/cuda_sampler.zig
+@@ -33,6 +33,7 @@ pub const Sampler = struct {
+     d: *const cuda.Driver,
+     module: cuda.Module,
+     tf_draw: cuda.Function,
++    tf_draw_rows: cuda.Function,
+     tf_logprob_rows: cuda.Function,
+     tf_grammar_mask: cuda.Function,
+     vocab: usize,
+@@ -48,20 +49,22 @@ pub const Sampler = struct {
+         var m = try cuda.Module.load(d, cuda.kernels.sample);
+         errdefer m.unload();
+         const f = try m.function("tf_draw");
++        const fr = try m.function("tf_draw_rows");
+         const lp = try m.function("tf_logprob_rows");
+         const gm = try m.function("tf_grammar_mask");
+         var full = try cuda.DeviceBuffer.alloc(d, rows * vocab * 2);
+         errdefer full.free();
+         var stage = try cuda.DeviceBuffer.alloc(d, stagingBytes(vocab, rows));
+         errdefer stage.free();
+-        var r = try cuda.DeviceBuffer.alloc(d, 16 * @sizeOf(Rule));
++        const slots = @max(rows, 16);
++        var r = try cuda.DeviceBuffer.alloc(d, slots * @sizeOf(Rule));
+         errdefer r.free();
+-        var meta = try cuda.DeviceBuffer.alloc(d, 16 * 16);
++        var meta = try cuda.DeviceBuffer.alloc(d, slots * 16);
+         errdefer meta.free();
+         var tok = try cuda.DeviceBuffer.alloc(d, rows * 4);
+         errdefer tok.free();
+         const prob = try cuda.DeviceBuffer.alloc(d, rows * 4);
+-        return .{ .d = d, .module = m, .tf_draw = f, .tf_logprob_rows = lp, .tf_grammar_mask = gm, .vocab = vocab, .rows = rows, .full = full, .stage = stage, .rule = r, .meta = meta, .tok = tok, .prob = prob };
++        return .{ .d = d, .module = m, .tf_draw = f, .tf_draw_rows = fr, .tf_logprob_rows = lp, .tf_grammar_mask = gm, .vocab = vocab, .rows = rows, .full = full, .stage = stage, .rule = r, .meta = meta, .tok = tok, .prob = prob };
+     }
+ 
+     pub fn deinit(s: *Sampler) void {
+@@ -102,36 +105,33 @@ pub const Sampler = struct {
+         args.add(s.meta.ptr);
+         args.add(@as(i32, 0));
+         args.add(s.tok.ptr);
+-        args.add(s.prob.ptr);
++        args.add(@as(u64, 0)); // PROB unused: skips full-vocab expf mass() pass in sample_full
+         try cuda.launch.launch(s.tf_draw, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 1024 } }, stream, &args);
+         try stream.synchronize();
+         try s.tok.download(0, std.mem.sliceAsBytes(out[0..rows]));
+     }
+ 
+-    /// Batched TP=1 sampled draw across multiple streams in one shared verify: 1 rule H2D, 1 meta H2D, 1 sync, 1 D2H.
++    /// Batched TP=1 sampled draw across multiple streams in one shared verify: 1 rule H2D, 1 meta H2D, 1 kernel launch, 1 sync, 1 D2H.
+     pub const BatchPart = struct { row0: usize, rows: usize, first: u64, rule: Rule };
+     pub fn drawBatch(s: *Sampler, stream: cuda.Stream, logits: u64, total_rows: usize, parts: []const BatchPart, out: []u32) !void {
+-        std.debug.assert(total_rows <= s.rows and out.len >= total_rows and parts.len <= 16);
+-        var rules: [16]Rule = undefined;
+-        var metas: [16][4]i32 = undefined;
+-        for (parts, 0..) |p, i| {
+-            rules[i] = p.rule;
+-            metas[i] = .{ @intCast(p.first - 1), 0, 0, 0 };
+-        }
+-        try s.rule.uploadAsync(0, std.mem.sliceAsBytes(rules[0..parts.len]), stream.handle);
+-        try s.meta.uploadAsync(0, std.mem.sliceAsBytes(metas[0..parts.len]), stream.handle);
+-        const V = s.vocab;
+-        for (parts, 0..) |p, i| {
+-            var args: cuda.Args = .{};
+-            args.add(logits + p.row0 * V * 2);
+-            args.add(@as(u32, @intCast(V)));
+-            args.add(s.rule.ptr + i * @sizeOf(Rule));
+-            args.add(s.meta.ptr + i * 16);
+-            args.add(@as(i32, 0));
+-            args.add(s.tok.ptr + p.row0 * 4);
+-            args.add(s.prob.ptr + p.row0 * 4);
+-            try cuda.launch.launch(s.tf_draw, .{ .grid = .{ .x = @intCast(p.rows) }, .block = .{ .x = 1024 } }, stream, &args);
++        std.debug.assert(total_rows <= s.rows and total_rows <= 64 and out.len >= total_rows and parts.len <= 16);
++        var rules: [64]Rule = undefined;
++        var metas: [64]i32 = undefined;
++        for (parts) |p| {
++            for (0..p.rows) |j| {
++                rules[p.row0 + j] = p.rule;
++                metas[p.row0 + j] = @intCast(p.first - 1 + j);
++            }
+         }
++        try s.rule.uploadAsync(0, std.mem.sliceAsBytes(rules[0..total_rows]), stream.handle);
++        try s.meta.uploadAsync(0, std.mem.sliceAsBytes(metas[0..total_rows]), stream.handle);
++        var args: cuda.Args = .{};
++        args.add(logits);
++        args.add(@as(u32, @intCast(s.vocab)));
++        args.add(s.rule.ptr);
++        args.add(s.meta.ptr);
++        args.add(s.tok.ptr);
++        try cuda.launch.launch(s.tf_draw_rows, .{ .grid = .{ .x = @intCast(total_rows) }, .block = .{ .x = 1024 } }, stream, &args);
+         try stream.synchronize();
+         try s.tok.download(0, std.mem.sliceAsBytes(out[0..total_rows]));
+     }
+-- 
+2.43.0
+

@@ -1,0 +1,753 @@
+From 2893ce482988a628a92759beb6d2dcf69f02024c Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 11:17:24 +0200
+Subject: [PATCH 43/44] glm-cuda: fused combine_hc_post, prefill
+ hc_post_partial_mma, batched KDA prep/out & TP=1 short-circuit
+
+---
+ zig/kernels/cuda/glm_glue_hc.cuh          | 183 ++++++++++++++++++++++
+ zig/kernels/cuda/glm_glue_rows.cuh        |  51 ++++++
+ zig/kernels/cuda/glm_kda.cu               |  78 +++++++++
+ zig/src/cuda/kda.zig                      |  81 ++++++++++
+ zig/src/families/glm/cuda_boundary.zig    |   1 +
+ zig/src/families/glm/cuda_engine_gate.zig |   1 +
+ zig/src/families/glm/cuda_engine_pick.zig |   8 +-
+ zig/src/families/glm/cuda_follow.zig      |   1 +
+ zig/src/families/glm/cuda_forward.zig     |  16 +-
+ zig/src/families/glm/cuda_glue.zig        |  31 +++-
+ zig/src/families/glm/cuda_shared.zig      |  61 +++++---
+ 11 files changed, 482 insertions(+), 30 deletions(-)
+
+diff --git a/zig/kernels/cuda/glm_glue_hc.cuh b/zig/kernels/cuda/glm_glue_hc.cuh
+index 525a76d..fcb8ad9 100644
+--- a/zig/kernels/cuda/glm_glue_hc.cuh
++++ b/zig/kernels/cuda/glm_glue_hc.cuh
+@@ -526,3 +526,186 @@ extern "C" __global__ void __launch_bounds__(128)
+     }
+   }
+ }
++
++__device__ __forceinline__ void hc_mma16816_bf16(float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
++  asm volatile(
++      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
++      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
++      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
++      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
++}
++
++template <bool COMBINE>
++__device__ __forceinline__ void hc_post_partial_r16_mma_body(
++    const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ xout,
++    const void* __restrict__ g_or_ey, int y_f32, const float* __restrict__ sy, const float* __restrict__ wts, int slots,
++    const float* __restrict__ post, const float* __restrict__ comb,
++    const __nv_bfloat16* __restrict__ fn, float* __restrict__ part, int64_t d, int64_t rows) {
++  using glm_glue::bf;
++  using glm_glue::rbf;
++  constexpr int R = 16, KB = 1024, NB = 16, S = 4;
++  const int64_t by = blockIdx.x;
++  const int64_t r0 = static_cast<int64_t>(blockIdx.y) * R;
++  const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
++  const int64_t wide = S * d;
++  const int q_t = t >> 4, c_t = t & 15;
++  __shared__ __align__(16) __nv_bfloat16 x_tile[S][R][128];
++  __shared__ __align__(16) __nv_bfloat16 w_tile[24][128];
++  float ss_acc[S] = {};
++  const int ws = warp >> 1, wk = warp & 1;
++  float acc[3][4] = {};
++  for (int step = 0; step < KB / 128; ++step) {
++    const int64_t c = by * KB + step * 128 + c_t * 8;
++    const int64_t r = r0 + q_t;
++    if (r < rows) {
++      float branch[8] = {};
++      if constexpr (COMBINE) {
++        for (int k = 0; k < slots - 1; ++k) {
++          const int64_t i = (r * slots + k) * d + c;
++          float v[8];
++          if (y_f32)
++            glm_glue::ld8(static_cast<const float*>(g_or_ey) + i, v);
++          else
++            glm_glue::ld8(static_cast<const __nv_bfloat16*>(g_or_ey) + i, v);
++          const float w = wts[r * slots + k];
++#pragma unroll
++          for (int j = 0; j < 8; ++j) branch[j] = __fmaf_rn(v[j], w, branch[j]);
++        }
++        {
++          float v[8];
++          glm_glue::ld8(sy + r * d + c, v);
++          const float w = wts[r * slots + (slots - 1)];
++#pragma unroll
++          for (int j = 0; j < 8; ++j) {
++            const float sv = y_f32 ? v[j] : rbf(v[j]);
++            branch[j] = __fmaf_rn(sv, w, branch[j]);
++          }
++        }
++      } else {
++        glm_glue::ld8(static_cast<const float*>(g_or_ey) + r * d + c, branch);
++      }
++      float xv[S][8];
++#pragma unroll
++      for (int s = 0; s < S; ++s) glm_glue::ld8(x + r * wide + s * d + c, xv[s]);
++#pragma unroll
++      for (int s = 0; s < S; ++s) {
++        const float* cm = comb + r * 16 + s;
++        const float c0 = cm[0], c1 = cm[4], c2 = cm[8], c3 = cm[12], p = post[r * 4 + s];
++        uint4 ou;
++        __nv_bfloat16* oh = reinterpret_cast<__nv_bfloat16*>(&ou);
++#pragma unroll
++        for (int j = 0; j < 8; ++j) {
++          float m = __fmul_rn(xv[1][j], c1);
++          m = __fmaf_rn(xv[0][j], c0, m);
++          m = __fmaf_rn(xv[2][j], c2, m);
++          m = __fmaf_rn(xv[3][j], c3, m);
++          const __nv_bfloat16 ov = __float2bfloat16_rn(__fmaf_rn(rbf(branch[j]), p, m));
++          oh[j] = ov;
++          const float f = bf(ov);
++          ss_acc[s] = __fmaf_rn(f, f, ss_acc[s]);
++        }
++        *reinterpret_cast<uint4*>(xout + r * wide + s * d + c) = ou;
++        *reinterpret_cast<uint4*>(x_tile[s][q_t] + ((c_t ^ (q_t & 7)) * 8)) = ou;
++      }
++    } else {
++      uint4 z = make_uint4(0, 0, 0, 0);
++#pragma unroll
++      for (int s = 0; s < S; ++s)
++        *reinterpret_cast<uint4*>(x_tile[s][q_t] + ((c_t ^ (q_t & 7)) * 8)) = z;
++    }
++    __syncthreads();
++    for (int s = 0; s < S; ++s) {
++      const int64_t b = s * 4 + by;
++      const int64_t base = b * KB + step * 128;
++      {
++        const int wr = t >> 4, wc = t & 15;
++        *reinterpret_cast<uint4*>(w_tile[wr] + ((wc ^ (wr & 7)) * 8)) =
++            __ldg(reinterpret_cast<const uint4*>(fn + static_cast<int64_t>(wr) * wide + base + wc * 8));
++        if (t < 128) {
++          const int wr2 = 16 + (t >> 4);
++          *reinterpret_cast<uint4*>(w_tile[wr2] + ((wc ^ (wr2 & 7)) * 8)) =
++              __ldg(reinterpret_cast<const uint4*>(fn + static_cast<int64_t>(wr2) * wide + base + wc * 8));
++        }
++      }
++      __syncthreads();
++      if (ws == s) {
++        const int k0 = wk * 64;
++#pragma unroll
++        for (int kk = 0; kk < 64; kk += 16) {
++          const int row_a = lane & 15;
++          const int ch_a = ((k0 + kk) >> 3) + (lane >> 4);
++          uint32_t a[4];
++          unsigned addr_a = static_cast<unsigned>(__cvta_generic_to_shared(&x_tile[s][row_a][(ch_a ^ (row_a & 7)) * 8]));
++          asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
++                       : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3]) : "r"(addr_a));
++#pragma unroll
++          for (int nt = 0; nt < 3; ++nt) {
++            const int row_b = nt * 8 + (lane & 7);
++            const int ch_b = ((k0 + kk) >> 3) + ((lane >> 3) & 1);
++            uint32_t b2[2];
++            unsigned addr_b = static_cast<unsigned>(__cvta_generic_to_shared(&w_tile[row_b][(ch_b ^ (row_b & 7)) * 8]));
++            asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
++                         : "=r"(b2[0]), "=r"(b2[1]) : "r"(addr_b));
++            hc_mma16816_bf16(acc[nt], a, b2);
++          }
++        }
++      }
++      __syncthreads();
++    }
++  }
++  for (int s = 0; s < S; ++s) {
++    float v = ss_acc[s];
++    for (int o = 8; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
++    if (c_t == 0 && r0 + q_t < rows) {
++      part[((r0 + q_t) * NB + s * 4 + by) * 32 + 24] = v;
++    }
++  }
++  __shared__ float red_out[S][R][24];
++  const int g = lane >> 2, qt = lane & 3;
++  if (wk == 1) {
++#pragma unroll
++    for (int nt = 0; nt < 3; ++nt) {
++      red_out[ws][g][nt * 8 + qt * 2] = acc[nt][0];
++      red_out[ws][g][nt * 8 + qt * 2 + 1] = acc[nt][1];
++      red_out[ws][g + 8][nt * 8 + qt * 2] = acc[nt][2];
++      red_out[ws][g + 8][nt * 8 + qt * 2 + 1] = acc[nt][3];
++    }
++  }
++  __syncthreads();
++  if (wk == 0) {
++    const int64_t b = ws * 4 + by;
++#pragma unroll
++    for (int nt = 0; nt < 3; ++nt) {
++      if (r0 + g < rows) {
++        float* o0 = part + ((r0 + g) * NB + b) * 32;
++        o0[nt * 8 + qt * 2] = acc[nt][0] + red_out[ws][g][nt * 8 + qt * 2];
++        o0[nt * 8 + qt * 2 + 1] = acc[nt][1] + red_out[ws][g][nt * 8 + qt * 2 + 1];
++      }
++      if (r0 + g + 8 < rows) {
++        float* o1 = part + ((r0 + g + 8) * NB + b) * 32;
++        o1[nt * 8 + qt * 2] = acc[nt][2] + red_out[ws][g + 8][nt * 8 + qt * 2];
++        o1[nt * 8 + qt * 2 + 1] = acc[nt][3] + red_out[ws][g + 8][nt * 8 + qt * 2 + 1];
++      }
++    }
++  }
++}
++
++extern "C" __global__ void __launch_bounds__(256, 2)
++    tf_glm_hc_post_partial_mma(const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ xout,
++                               const float* __restrict__ g, const float* __restrict__ post,
++                               const float* __restrict__ comb, const __nv_bfloat16* __restrict__ fn,
++                               float* __restrict__ part, int64_t d, int64_t rows) {
++  glm_pdl::enter();
++  hc_post_partial_r16_mma_body<false>(x, xout, g, 1, nullptr, nullptr, 0, post, comb, fn, part, d, rows);
++}
++
++extern "C" __global__ void __launch_bounds__(256, 2)
++    tf_glm_hc_post_partial_combine_mma(const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ xout,
++                                       const void* __restrict__ ey, int y_f32, const float* __restrict__ sy,
++                                       const float* __restrict__ wts, int slots,
++                                       const float* __restrict__ post, const float* __restrict__ comb,
++                                       const __nv_bfloat16* __restrict__ fn, float* __restrict__ part,
++                                       int64_t d, int64_t rows) {
++  glm_pdl::enter();
++  hc_post_partial_r16_mma_body<true>(x, xout, ey, y_f32, sy, wts, slots, post, comb, fn, part, d, rows);
++}
+diff --git a/zig/kernels/cuda/glm_glue_rows.cuh b/zig/kernels/cuda/glm_glue_rows.cuh
+index 73f4b16..6e21e12 100644
+--- a/zig/kernels/cuda/glm_glue_rows.cuh
++++ b/zig/kernels/cuda/glm_glue_rows.cuh
+@@ -174,6 +174,57 @@ extern "C" __global__ void tf_glm_combine_shared(
+   *reinterpret_cast<float4*>(o + 4) = make_float4(a[4], a[5], a[6], a[7]);
+ }
+ 
++// Fused combine_shared + hc_post for TP=1 decode (bit-identical to separate kernels, eliminates b.gathered & 42 launches/r).
++extern "C" __global__ void __launch_bounds__(128) tf_glm_combine_hc_post(
++    const void* __restrict__ ey, int y_f32, const float* __restrict__ sy, const float* __restrict__ wts,
++    const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ xout,
++    const float* __restrict__ post, const float* __restrict__ comb, int64_t d, int slots) {
++  glm_pdl::enter();
++  const int64_t c = glm_glue::col8();
++  if (c >= d) return;
++  const int64_t r = blockIdx.x;
++  float branch[8] = {};
++  for (int k = 0; k < slots - 1; ++k) {
++    const int64_t i = (r * slots + k) * d + c;
++    float v[8];
++    if (y_f32)
++      glm_glue::ld8(static_cast<const float*>(ey) + i, v);
++    else
++      glm_glue::ld8(static_cast<const __nv_bfloat16*>(ey) + i, v);
++    const float w = wts[r * slots + k];
++#pragma unroll
++    for (int j = 0; j < 8; ++j) branch[j] = __fmaf_rn(v[j], w, branch[j]);
++  }
++  {
++    float v[8];
++    glm_glue::ld8(sy + r * d + c, v);
++    const float w = wts[r * slots + (slots - 1)];
++#pragma unroll
++    for (int j = 0; j < 8; ++j) {
++      const float sv = y_f32 ? v[j] : rbf(v[j]);
++      branch[j] = __fmaf_rn(sv, w, branch[j]);
++    }
++  }
++  float xv[4][8];
++#pragma unroll
++  for (int t = 0; t < 4; ++t) glm_glue::ld8(x + r * 4 * d + t * d + c, xv[t]);
++#pragma unroll
++  for (int s = 0; s < 4; ++s) {
++    const float* cm = comb + r * 16 + s;
++    const float c0 = cm[0], c1 = cm[4], c2 = cm[8], c3 = cm[12], p = post[r * 4 + s];
++    float o[8];
++#pragma unroll
++    for (int j = 0; j < 8; ++j) {
++      float m = __fmul_rn(xv[1][j], c1);
++      m = __fmaf_rn(xv[0][j], c0, m);
++      m = __fmaf_rn(xv[2][j], c2, m);
++      m = __fmaf_rn(xv[3][j], c3, m);
++      o[j] = __fmaf_rn(rbf(branch[j]), p, m);
++    }
++    glm_glue::st8(xout + r * 4 * d + s * d + c, o);
++  }
++}
++
+ // glue._router_sum and qmm._reduce: ks slices of `total` fp32 added in order (fp32 or bf16 out), 8 values a thread.
+ extern "C" __global__ void tf_glm_slice_sum(const float* part, void* out, int64_t total, int ks, int f32) {
+   glm_pdl::enter();
+diff --git a/zig/kernels/cuda/glm_kda.cu b/zig/kernels/cuda/glm_kda.cu
+index e1cbf26..e0c22b2 100644
+--- a/zig/kernels/cuda/glm_kda.cu
++++ b/zig/kernels/cuda/glm_kda.cu
+@@ -117,6 +117,84 @@ extern "C" __global__ void __launch_bounds__(512) tf_glm_kda_step_lazy_batched(
+         d.q_in, d.k_save, d.v_save, d.g_save, d.b_save, d.rows, d.y_out, d.state_out);
+ }
+ 
++struct KdaPrepSeg {
++    const __nv_bfloat16* p_src;
++    __nv_bfloat16* p_dst;
++    const __nv_bfloat16* a;
++    const __nv_bfloat16* conv_state;
++    float* q_out;
++    float* k_save;
++    __nv_bfloat16* v_save;
++    float* g_save;
++    float* b_save;
++    int rows;
++    int pad;
++};
++struct KdaPrepBatch {
++    KdaPrepSeg s[4];
++    int count;
++    int pad;
++};
++
++// Batched multi-segment decode prep + inline q/k/v copy to st.proj (eliminates 4x cuMemcpyDtoDAsync & 4x prep/layer).
++extern "C" __global__ void __launch_bounds__(512) tf_glm_kda_prep_batched(
++        int H, int p_stride, int b_off, int a_stride, const float* __restrict__ cw,
++        const float* __restrict__ a_log, const float* __restrict__ dt_bias, float lower,
++        const __grid_constant__ KdaPrepBatch batch) {
++    glm_pdl::enter();
++    const int seg = blockIdx.z;
++    if (seg >= batch.count) return;
++    const KdaPrepSeg d = batch.s[seg];
++    const int r = blockIdx.x;
++    if (r >= d.rows) return;
++    if (d.p_dst != nullptr && threadIdx.x < 3 * DK) {
++        const int c = (threadIdx.x / DK) * H * DK + blockIdx.y * DK + (threadIdx.x % DK);
++        d.p_dst[(size_t)r * p_stride + c] = d.p_src[(size_t)r * p_stride + c];
++    }
++    prep_kernel_body(
++        H, d.p_src, p_stride, b_off, d.a, a_stride, d.conv_state, cw, a_log, dt_bias, lower,
++        d.q_out, d.k_save, d.v_save, d.g_save, d.b_save);
++}
++
++struct KdaOutSeg {
++    const __nv_bfloat16* y_in;
++    const __nv_bfloat16* g;
++    __nv_bfloat16* out;
++    const float* k_src;
++    const __nv_bfloat16* v_src;
++    const float* g_src;
++    const float* b_src;
++    float* k_dst;
++    __nv_bfloat16* v_dst;
++    float* g_dst;
++    float* b_dst;
++    int rows;
++    int has_save;
++};
++struct KdaOutBatch {
++    KdaOutSeg s[4];
++    int count;
++    int pad;
++};
++
++// Batched multi-segment decode gated RMSNorm + optional lazy save copy (grid=(max_rows, H, count)).
++extern "C" __global__ void __launch_bounds__(128) tf_glm_kda_out_batched(
++        int H, int g_stride, const __nv_bfloat16* __restrict__ norm_w, float eps,
++        const __grid_constant__ KdaOutBatch batch) {
++    glm_pdl::enter();
++    const int seg = blockIdx.z;
++    if (seg >= batch.count) return;
++    const KdaOutSeg d = batch.s[seg];
++    if ((int)blockIdx.x >= d.rows) return;
++    if (d.has_save) {
++        out_save_kernel_body(
++            H, d.y_in, d.g, g_stride, norm_w, eps, d.out,
++            d.k_src, d.v_src, d.g_src, d.b_src, d.k_dst, d.v_dst, d.g_dst, d.b_dst);
++    } else {
++        out_kernel_body(H, d.y_in, d.g, g_stride, norm_w, eps, d.out);
++    }
++}
++
+ extern "C" __global__ void __launch_bounds__(128) tf_glm_kda_out(
+         int H, const __nv_bfloat16* __restrict__ y_in, const __nv_bfloat16* __restrict__ G, int g_stride,
+         const __nv_bfloat16* __restrict__ norm_w, float eps, __nv_bfloat16* __restrict__ out) {
+diff --git a/zig/src/cuda/kda.zig b/zig/src/cuda/kda.zig
+index be5e1c8..846c856 100644
+--- a/zig/src/cuda/kda.zig
++++ b/zig/src/cuda/kda.zig
+@@ -29,6 +29,8 @@ pub const Kernels = struct {
+     step_wy16_out: ?cuda.Function = null,
+     step_lazy: ?cuda.Function = null,
+     step_lazy_batched: ?cuda.Function = null,
++    prep_batched: ?cuda.Function = null,
++    out_batched: ?cuda.Function = null,
+     out: cuda.Function,
+     out_save: ?cuda.Function = null,
+     pdl: bool, // dependent launches (each entry opens with glm_pdl::enter()); the loader's caller opts in
+@@ -42,6 +44,8 @@ pub const Kernels = struct {
+         k.step_wy16_out = loadOptional(m, "tf_glm_kda_step_wy16_out");
+         k.step_lazy = loadOptional(m, "tf_glm_kda_step_lazy");
+         k.step_lazy_batched = loadOptional(m, "tf_glm_kda_step_lazy_batched");
++        k.prep_batched = loadOptional(m, "tf_glm_kda_prep_batched");
++        k.out_batched = loadOptional(m, "tf_glm_kda_out_batched");
+         k.out_save = loadOptional(m, "tf_glm_kda_out_save");
+         k.pdl = false;
+         return k;
+@@ -120,8 +124,85 @@ pub const SegStep = extern struct {
+     rows: c_int,
+ };
+ pub const SegBatch = extern struct { s: [4]SegStep, count: c_int, pad: c_int = 0 };
++pub const PrepSeg = extern struct {
++    p_src: u64,
++    p_dst: u64,
++    a: u64,
++    conv_state: u64,
++    q_out: u64,
++    k_save: u64,
++    v_save: u64,
++    g_save: u64,
++    b_save: u64,
++    rows: c_int,
++    pad: c_int = 0,
++};
++pub const PrepBatch = extern struct { s: [4]PrepSeg, count: c_int, pad: c_int = 0 };
++pub const OutSeg = extern struct {
++    y_in: u64,
++    g: u64,
++    out: u64,
++    k_src: u64,
++    v_src: u64,
++    g_src: u64,
++    b_src: u64,
++    k_dst: u64,
++    v_dst: u64,
++    g_dst: u64,
++    b_dst: u64,
++    rows: c_int,
++    has_save: c_int,
++};
++pub const OutBatch = extern struct { s: [4]OutSeg, count: c_int, pad: c_int = 0 };
+ comptime {
+     std.debug.assert(@sizeOf(SegStep) == 104 and @sizeOf(SegBatch) == 424);
++    std.debug.assert(@sizeOf(PrepSeg) == 80 and @sizeOf(PrepBatch) == 328);
++    std.debug.assert(@sizeOf(OutSeg) == 96 and @sizeOf(OutBatch) == 392);
++}
++
++pub fn prepBatched(ks: *const Kernels, stream: cuda.Stream, heads: usize, p_stride: usize, b_off: usize, a_stride: usize, conv_w: u64, a_log: u64, dt_bias: u64, lower: f32, max_rows: usize, batch: PrepBatch) !void {
++    var a: cuda.Args = .{};
++    a.add(@as(c_int, @intCast(heads)));
++    a.add(@as(c_int, @intCast(p_stride)));
++    a.add(@as(c_int, @intCast(b_off)));
++    a.add(@as(c_int, @intCast(a_stride)));
++    for ([_]u64{ conv_w, a_log, dt_bias }) |v| a.add(v);
++    a.add(lower);
++    a.add(batch);
++    try cuda.launch.launch(ks.prep_batched.?, .{ .grid = .{ .x = @intCast(max_rows), .y = @intCast(heads), .z = @intCast(batch.count) }, .block = .{ .x = 512 }, .pdl = ks.pdl }, stream, &a);
++}
++
++pub fn stepLazyOnly(ks: *const Kernels, stream: cuda.Stream, heads: usize, d: SegStep) !void {
++    const h: c_int = @intCast(heads);
++    if (d.prev_rows > 0) {
++        var b: cuda.Args = .{};
++        b.add(h);
++        b.add(d.state_in);
++        for ([_]u64{ d.prev_k, d.prev_v, d.prev_g, d.prev_b }) |v| b.add(v);
++        b.add(d.prev_rows);
++        for ([_]u64{ d.q_in, d.k_save, d.v_save, d.g_save, d.b_save }) |v| b.add(v);
++        b.add(d.rows);
++        b.add(d.y_out);
++        b.add(d.state_out);
++        return cuda.launch.launch(ks.step_lazy.?, .{ .grid = .{ .x = dv / 4 / 16, .y = @intCast(heads) }, .block = .{ .x = 16 * 32 }, .pdl = ks.pdl }, stream, &b);
++    }
++    var b: cuda.Args = .{};
++    b.add(h);
++    for ([_]u64{ d.state_in, d.q_in, d.k_save, d.v_save, d.g_save, d.b_save }) |v| b.add(v);
++    b.add(d.rows);
++    b.add(d.y_out);
++    b.add(@as(u64, 0));
++    return cuda.launch.launch(ks.step_wide.?, .{ .grid = .{ .x = dv / 4 / 16, .y = @intCast(heads) }, .block = .{ .x = 16 * 32 }, .pdl = ks.pdl }, stream, &b);
++}
++
++pub fn outBatched(ks: *const Kernels, stream: cuda.Stream, heads: usize, g_stride: usize, norm_w: u64, eps: f32, max_rows: usize, batch: OutBatch) !void {
++    var o: cuda.Args = .{};
++    o.add(@as(c_int, @intCast(heads)));
++    o.add(@as(c_int, @intCast(g_stride)));
++    o.add(norm_w);
++    o.add(eps);
++    o.add(batch);
++    try cuda.launch.launch(ks.out_batched.?, .{ .grid = .{ .x = @intCast(max_rows), .y = @intCast(heads), .z = @intCast(batch.count) }, .block = .{ .x = dv }, .pdl = ks.pdl }, stream, &o);
+ }
+ 
+ pub fn prepOnly(ks: *const Kernels, stream: cuda.Stream, c: Chain, rows: usize, s: Saves, w: Wide) !void {
+diff --git a/zig/src/families/glm/cuda_boundary.zig b/zig/src/families/glm/cuda_boundary.zig
+index 642b0d8..df4527e 100644
+--- a/zig/src/families/glm/cuda_boundary.zig
++++ b/zig/src/families/glm/cuda_boundary.zig
+@@ -14,6 +14,7 @@ comptime {
+ 
+ /// Every rank's partial of `rows` rows into every rank's gathered buffer, rank order (reduce.sums' gather).
+ pub fn resolve(f: *const Forward, rows: usize) !void {
++    if (f.ranks.len == 1 and f.ranks[0].w.share.world <= 1) return;
+     const stamp = prof_mod.span(f.prof, f.stream, .all_gather);
+     defer stamp.end();
+     const c = &f.ranks[0].w.config;
+diff --git a/zig/src/families/glm/cuda_engine_gate.zig b/zig/src/families/glm/cuda_engine_gate.zig
+index e51ca17..fd79909 100644
+--- a/zig/src/families/glm/cuda_engine_gate.zig
++++ b/zig/src/families/glm/cuda_engine_gate.zig
+@@ -21,6 +21,7 @@ pub fn gate(e: *Engine, cancel: ?Cancel) !void {
+ 
+ /// The ranks' maximum of `v` (an all-reduce on the engine's stream).
+ pub fn shared(e: *Engine, v: f64) !f64 {
++    if (e.share.world <= 1) return v;
+     var x = v;
+     try e.shared_buf.uploadAsync(0, std.mem.asBytes(&x), e.stream.handle);
+     const stamp = prof_mod.span(e.profiling_prompt, e.stream, .control_reduce);
+diff --git a/zig/src/families/glm/cuda_engine_pick.zig b/zig/src/families/glm/cuda_engine_pick.zig
+index 9936bd4..44afb6e 100644
+--- a/zig/src/families/glm/cuda_engine_pick.zig
++++ b/zig/src/families/glm/cuda_engine_pick.zig
+@@ -29,7 +29,9 @@ pub fn greedyRows(e: *Engine, logits: u64, rows: usize, out: []u32) !void {
+         a.add(mine + r * pair_bytes);
+         try cuda_pdl.launch(e.m.glue.top1, .{ .grid = .{ .x = 1 }, .block = .{ .x = 1024 } }, e.stream, &a);
+     }
+-    if (e.group) |g| try g.allGather(e.stream, mine, e.pairs.ptr, bytes) else try e.lib.check(e.lib.api.ncclAllGather(mine, e.pairs.ptr, bytes, .u8, e.comm, e.stream.handle), "ncclAllGather");
++    if (world > 1) {
++        if (e.group) |g| try g.allGather(e.stream, mine, e.pairs.ptr, bytes) else try e.lib.check(e.lib.api.ncclAllGather(mine, e.pairs.ptr, bytes, .u8, e.comm, e.stream.handle), "ncclAllGather");
++    }
+     try e.stream.synchronize();
+     try e.checkGathers();
+     var all: [ranks.max_world * pick_rows][4]u32 = undefined;
+@@ -56,7 +58,9 @@ fn pick(e: *Engine, logits: u64, sums: bool) !chance.Pick {
+     try cuda_pdl.launch(if (sums) e.m.glue.top1_sums else e.m.glue.top1, .{ .grid = .{ .x = 1 }, .block = .{ .x = 1024 } }, e.stream, &a);
+     const mine = e.pairs.ptr + e.share.rank * pair_bytes;
+     const stamp = @import("cuda_prof.zig").span(e.profiling_prompt, e.stream, .token_gather);
+-    if (e.group) |g| try g.allGather(e.stream, mine, e.pairs.ptr, pair_bytes) else try e.lib.check(e.lib.api.ncclAllGather(mine, e.pairs.ptr, pair_bytes, .u8, e.comm, e.stream.handle), "ncclAllGather");
++    if (world > 1) {
++        if (e.group) |g| try g.allGather(e.stream, mine, e.pairs.ptr, pair_bytes) else try e.lib.check(e.lib.api.ncclAllGather(mine, e.pairs.ptr, pair_bytes, .u8, e.comm, e.stream.handle), "ncclAllGather");
++    }
+     stamp.end();
+     try e.stream.synchronize();
+     try e.checkGathers();
+diff --git a/zig/src/families/glm/cuda_follow.zig b/zig/src/families/glm/cuda_follow.zig
+index b72b915..82a06f3 100644
+--- a/zig/src/families/glm/cuda_follow.zig
++++ b/zig/src/families/glm/cuda_follow.zig
+@@ -141,6 +141,7 @@ pub const Leader = struct {
+ 
+     /// The step on the bound stream's sequence (its slot) to every rank.
+     fn send(x: Leader, h: Header, ids: []const u32) !void {
++        if (x.e.share.world <= 1) return;
+         var hh = h;
+         hh.slot = x.e.slot;
+         if (x.link.asleep) { // the other ranks wait on their lines, not in NCCL: wake them for this step
+diff --git a/zig/src/families/glm/cuda_forward.zig b/zig/src/families/glm/cuda_forward.zig
+index 01460ba..882283e 100644
+--- a/zig/src/families/glm/cuda_forward.zig
++++ b/zig/src/families/glm/cuda_forward.zig
+@@ -201,10 +201,19 @@ pub const Forward = struct {
+         defer stamp.end();
+         const c = &r.w.config;
+         const b = r.b;
+-        const y_f32 = !(b.prefill and m.exl3 == null);
++        const y_f32 = !b.prefill or m.exl3 != null;
+         try glue.hcPostPreCombine(f.set(), f.stream, b.x, b.moe.ey, y_f32, b.moe.sy, b.moe.wts, m.top_k + 1, b.post, b.comb, hc.fn_w, hc.base, hc.scale, norm, b.normed, b.xs, b.post, b.comb, b.hcpart, c.eps, c.hc_eps, c.sinkhorn, rows, c.hidden, c.hc);
+     }
+ 
++    fn postCombine(f: *const Forward, r: Rank, m: moe.Layer, rows: usize) !void {
++        const stamp = prof_mod.span(f.prof, f.stream, .glue);
++        defer stamp.end();
++        const c = &r.w.config;
++        const b = r.b;
++        const y_f32 = !b.prefill or m.exl3 != null;
++        try glue.combineHcPost(f.set(), f.stream, b.moe.ey, y_f32, b.moe.sy, b.moe.wts, b.x, b.x, b.post, b.comb, rows, c.hidden, m.top_k + 1);
++    }
++
+     fn post(f: *const Forward, r: Rank, rows: usize) !void {
+         const stamp = prof_mod.span(f.prof, f.stream, .glue);
+         defer stamp.end();
+@@ -464,6 +473,7 @@ pub const Forward = struct {
+             if (f.prof) |p| p.mark(f.stream, .gather_a);
+             prof_mod.context(f.prof, j, null, .ffn);
+             const fuse_moe_hc = fuse_hc and j + 1 < layers.len and layers[j].ffn == .moe;
++            const fuse_dec_combine = !fuse_hc and f.ranks.len == 1 and f.ranks[0].w.share.world == 1 and layers[j].ffn == .moe and c.hc == 4;
+             for (f.ranks) |r| {
+                 const l = r.w.layers[j];
+                 if (fuse_hc) {
+@@ -472,7 +482,7 @@ pub const Forward = struct {
+                     try f.post(r, R);
+                     try f.pre(r, l.ffn_hc, l.post_norm, R);
+                 }
+-                if (fuse_moe_hc) {
++                if (fuse_moe_hc or fuse_dec_combine) {
+                     const stamp = prof_mod.span(f.prof, f.stream, .ffn);
+                     defer stamp.end();
+                     const m = l.ffn.moe;
+@@ -487,6 +497,8 @@ pub const Forward = struct {
+             try f.resolve(R);
+             if (fuse_moe_hc) {
+                 try f.postPreCombine(f.ranks[0], layers[j].ffn.moe, layers[j + 1].attn_hc, layers[j + 1].in_norm, R);
++            } else if (fuse_dec_combine) {
++                try f.postCombine(f.ranks[0], layers[j].ffn.moe, R);
+             } else if (fuse_hc and j + 1 < layers.len) {
+                 try f.postPre(f.ranks[0], layers[j + 1].attn_hc, layers[j + 1].in_norm, R);
+             } else {
+diff --git a/zig/src/families/glm/cuda_glue.zig b/zig/src/families/glm/cuda_glue.zig
+index 4be49fc..5bb47ed 100644
+--- a/zig/src/families/glm/cuda_glue.zig
++++ b/zig/src/families/glm/cuda_glue.zig
+@@ -34,8 +34,11 @@ pub const Kernels = struct {
+     hc_post: cuda.Function,
+     hc_post_partial: cuda.Function,
+     hc_post_partial_combine: cuda.Function,
++    hc_post_partial_mma: cuda.Function,
++    hc_post_partial_combine_mma: cuda.Function,
+     combine: cuda.Function,
+     combine_shared: cuda.Function,
++    combine_hc_post: cuda.Function,
+     slice_sum: cuda.Function,
+     top1: cuda.Function,
+     top1_sums: cuda.Function,
+@@ -270,12 +273,25 @@ pub fn hcPre(set: Set, stream: cuda.Stream, x: u64, fn_w: u64, base: u64, scale:
+     try cuda_pdl.launch(f, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, stream, &b);
+ }
+ 
++var hc_mma_state: std.atomic.Value(u8) = .init(0); // 0=unchecked, 1=off, 2=on
++fn hcMmaOn() bool {
++    const v = hc_mma_state.load(.monotonic);
++    if (v != 0) return v == 2;
++    const on = if (std.c.getenv("TF_GLM_HC_MMA")) |s| s[0] != '0' else true;
++    hc_mma_state.store(if (on) 2 else 1, .monotonic);
++    return on;
++}
++
+ /// Fused hc_post + hc_pre for TP=1 prefill (world==1, S=4, D=4096): skips redundant global reads of x in hc_partial.
+ pub fn hcPostPre(set: Set, stream: cuda.Stream, x: u64, g: u64, prev_post: u64, prev_comb: u64, fn_w: u64, base: u64, scale: u64, norm: Norm, out: u64, xs: u64, post: u64, comb: u64, part: u64, eps: f32, hc_eps: f32, iters: usize, rows: usize, d: usize, s: usize) !void {
+     if (d != 4096 or s != 4) return error.HcShape;
+     var a: cuda.Args = .{};
+     inline for (.{ x, x, g, prev_post, prev_comb, fn_w, part, i64of(d), i64of(rows) }) |v| a.add(v);
+-    try cuda_pdl.launch(set.glue.hc_post_partial, .{ .grid = .{ .x = 4, .y = cdiv(rows, 4) }, .block = .{ .x = 128 } }, stream, &a);
++    if (rows >= 64 and hcMmaOn()) {
++        try cuda_pdl.launch(set.glue.hc_post_partial_mma, .{ .grid = .{ .x = 4, .y = cdiv(rows, 16) }, .block = .{ .x = 256 } }, stream, &a);
++    } else {
++        try cuda_pdl.launch(set.glue.hc_post_partial, .{ .grid = .{ .x = 4, .y = cdiv(rows, 4) }, .block = .{ .x = 128 } }, stream, &a);
++    }
+     const f, const w = switch (norm) {
+         .bf16 => |p| .{ set.glue.hc_finish, p },
+         .f32 => |p| .{ set.glue.hc_finish_f32w, p },
+@@ -290,7 +306,11 @@ pub fn hcPostPreCombine(set: Set, stream: cuda.Stream, x: u64, ey: u64, y_f32: b
+     if (d != 4096 or s != 4) return error.HcShape;
+     var a: cuda.Args = .{};
+     inline for (.{ x, x, ey, @as(c_int, @intFromBool(y_f32)), sy, wts, cint(slots), prev_post, prev_comb, fn_w, part, i64of(d), i64of(rows) }) |v| a.add(v);
+-    try cuda_pdl.launch(set.glue.hc_post_partial_combine, .{ .grid = .{ .x = 4, .y = cdiv(rows, 4) }, .block = .{ .x = 128 } }, stream, &a);
++    if (rows >= 64 and hcMmaOn()) {
++        try cuda_pdl.launch(set.glue.hc_post_partial_combine_mma, .{ .grid = .{ .x = 4, .y = cdiv(rows, 16) }, .block = .{ .x = 256 } }, stream, &a);
++    } else {
++        try cuda_pdl.launch(set.glue.hc_post_partial_combine, .{ .grid = .{ .x = 4, .y = cdiv(rows, 4) }, .block = .{ .x = 128 } }, stream, &a);
++    }
+     const f, const w = switch (norm) {
+         .bf16 => |p| .{ set.glue.hc_finish, p },
+         .f32 => |p| .{ set.glue.hc_finish_f32w, p },
+@@ -300,6 +320,13 @@ pub fn hcPostPreCombine(set: Set, stream: cuda.Stream, x: u64, ey: u64, y_f32: b
+     try cuda_pdl.launch(f, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, stream, &b);
+ }
+ 
++/// Fused combineShared + hc_post for TP=1 decode (world==1, S=4): skips b.gathered write/read & 42 launches/round.
++pub fn combineHcPost(set: Set, stream: cuda.Stream, ey: u64, y_f32: bool, sy: u64, wts: u64, x: u64, xout: u64, post: u64, comb: u64, rows: usize, d: usize, slots: usize) !void {
++    var a: cuda.Args = .{};
++    inline for (.{ ey, @as(c_int, @intFromBool(y_f32)), sy, wts, x, xout, post, comb, i64of(d), cint(slots) }) |v| a.add(v);
++    try rows8Launch(set.glue.combine_hc_post, stream, &a, rows, d, .{ ey, sy, xout });
++}
++
+ /// glue.hc_post: branch = bf16(`g`, rank 0 first); xout[s] = bf16(post[s] branch + sum_t comb[t][s] x[t]); x may alias.
+ pub fn hcPost(set: Set, stream: cuda.Stream, x: u64, xout: u64, g: u64, post: u64, comb: u64, rows: usize, d: usize, s: usize, world: usize) !void {
+     if (s != 4) return error.StreamsNotFour;
+diff --git a/zig/src/families/glm/cuda_shared.zig b/zig/src/families/glm/cuda_shared.zig
+index 6800318..c73bdca 100644
+--- a/zig/src/families/glm/cuda_shared.zig
++++ b/zig/src/families/glm/cuda_shared.zig
+@@ -48,19 +48,19 @@ pub fn mixer(f: *const fw.Forward, r: fw.Rank, l: weights.Layer, li: usize, di:
+             s.p = b.kproj;
+             try kda_block.project(f.set(), f.stream, k, s, b.normed, c.hidden, rows);
+             if (f.prefetch()) |p| try p.fork(f.stream, l.index, .o); // TF_GLM_L2PF: o read into L2 while the chains run
+-            if (!b.prefill and f.kda_wide and f.m.kda.lazyReady() and f.m.kda.step_lazy_batched != null and r.segs.len >= 3 and r.segs.len <= 4) {
++            if (!b.prefill and f.kda_wide and f.m.kda.lazyReady() and f.m.kda.step_lazy_batched != null and f.m.kda.prep_batched != null and f.m.kda.out_batched != null and r.segs.len >= 2 and r.segs.len <= 4) {
+                 const fa = 3 * n;
++                var prep_b: kda.PrepBatch = std.mem.zeroes(kda.PrepBatch);
+                 var batch: kda.SegBatch = std.mem.zeroes(kda.SegBatch);
++                var out_b: kda.OutBatch = std.mem.zeroes(kda.OutBatch);
++                prep_b.count = @intCast(r.segs.len);
+                 batch.count = @intCast(r.segs.len);
+-                var seg_c: [4]kda.Chain = undefined;
+-                var seg_s: [4]kda.Saves = undefined;
+-                var seg_w: [4]kda.Wide = undefined;
+-                var seg_lz: [4]?kda.Lazy = undefined;
++                out_b.count = @intCast(r.segs.len);
++                var max_rows: usize = 0;
+                 for (r.segs, 0..) |g, idx| {
+                     const st = g.st;
+                     const cur = st.cur[li];
+                     const vp = st.proj + li * st.proj_layer * 2;
+-                    try f.d.check(f.d.api.cuMemcpyDtoDAsync_v2(vp, b.kproj + g.row0 * w * 2, g.rows * w * 2, f.stream.handle), "cuMemcpyDtoDAsync");
+                     const kv = li * fw.window_rows * st.heads * kda.dk;
+                     const sk = st.save_k + kv * 4;
+                     const sv = st.save_v + kv * 2;
+@@ -76,38 +76,51 @@ pub fn mixer(f: *const fw.Forward, r: fw.Rank, l: weights.Layer, li: usize, di:
+                         .g = s.saves.g + g.row0 * n * 4,
+                         .b = s.saves.b + g.row0 * k.heads * 4,
+                     };
+-                    if (st.deferred_keep == 0) {
++                    const has_lazy = st.deferred_keep > 0;
++                    if (!has_lazy) {
+                         saves_slice.k = sk;
+                         saves_slice.v = sv;
+                         saves_slice.g = sg;
+                         saves_slice.b = sb;
+                     }
+-                    const ch: kda.Chain = .{
+-                        .p = vp, .p_stride = w, .b_off = fa + 2 * kda.dk,
+-                        .a = s.ka + g.row0 * n * 2, .a_stride = n,
+-                        .g = s.kg + g.row0 * n * 2, .g_stride = n,
+-                        .conv_state = conv, .conv_w = k.conv_w, .state_in = st.recAt(cur, li),
+-                        .a_log = k.a_log, .dt_bias = k.dt_bias, .norm_w = k.norm_w,
+-                        .eps = k.eps, .lower = k.lower, .heads = k.heads,
++                    max_rows = @max(max_rows, g.rows);
++                    prep_b.s[idx] = .{
++                        .p_src = b.kproj + g.row0 * w * 2,
++                        .p_dst = vp,
++                        .a = s.ka + g.row0 * n * 2,
++                        .conv_state = conv,
++                        .q_out = w_slice.q,
++                        .k_save = saves_slice.k,
++                        .v_save = saves_slice.v,
++                        .g_save = saves_slice.g,
++                        .b_save = saves_slice.b,
++                        .rows = @intCast(g.rows),
+                     };
+-                    try kda.prepOnly(&f.m.kda, f.stream, ch, g.rows, saves_slice, w_slice);
+-                    seg_c[idx] = ch;
+-                    seg_s[idx] = saves_slice;
+-                    seg_w[idx] = w_slice;
+-                    seg_lz[idx] = if (st.deferred_keep > 0) .{ .prev_k = sk, .prev_v = sv, .prev_g = sg, .prev_b = sb, .prev_rows = st.deferred_keep } else null;
+                     batch.s[idx] = .{
+                         .state_in = st.recAt(cur, li),
+                         .prev_k = sk, .prev_v = sv, .prev_g = sg, .prev_b = sb,
+                         .q_in = w_slice.q, .k_save = saves_slice.k, .v_save = saves_slice.v, .g_save = saves_slice.g, .b_save = saves_slice.b,
+-                        .y_out = w_slice.y, .state_out = if (st.deferred_keep > 0) saves_slice.state_out else 0,
++                        .y_out = w_slice.y, .state_out = if (has_lazy) saves_slice.state_out else 0,
+                         .prev_rows = @intCast(st.deferred_keep), .rows = @intCast(g.rows),
+                     };
+-                    if (st.deferred_keep > 0) st.cur[li] = 1 - cur;
++                    out_b.s[idx] = .{
++                        .y_in = w_slice.y,
++                        .g = s.kg + g.row0 * n * 2,
++                        .out = saves_slice.out,
++                        .k_src = saves_slice.k, .v_src = saves_slice.v, .g_src = saves_slice.g, .b_src = saves_slice.b,
++                        .k_dst = sk, .v_dst = sv, .g_dst = sg, .b_dst = sb,
++                        .rows = @intCast(g.rows),
++                        .has_save = @intFromBool(has_lazy),
++                    };
++                    if (has_lazy) st.cur[li] = 1 - cur;
+                 }
+-                try kda.stepLazyBatched(&f.m.kda, f.stream, k.heads, batch);
+-                for (r.segs, 0..) |g, idx| {
+-                    try kda.outOnly(&f.m.kda, f.stream, seg_c[idx], g.rows, seg_s[idx], seg_w[idx], seg_lz[idx]);
++                try kda.prepBatched(&f.m.kda, f.stream, k.heads, w, fa + 2 * kda.dk, n, k.conv_w, k.a_log, k.dt_bias, k.lower, max_rows, prep_b);
++                if (r.segs.len >= 3) {
++                    try kda.stepLazyBatched(&f.m.kda, f.stream, k.heads, batch);
++                } else {
++                    for (0..r.segs.len) |idx| try kda.stepLazyOnly(&f.m.kda, f.stream, k.heads, batch.s[idx]);
+                 }
++                try kda.outBatched(&f.m.kda, f.stream, k.heads, n, k.norm_w, k.eps, max_rows, out_b);
+             } else for (r.segs) |g| {
+                 const st = g.st;
+                 const cur = st.cur[li];

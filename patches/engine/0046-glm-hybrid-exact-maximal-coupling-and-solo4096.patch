@@ -1,0 +1,752 @@
+diff --git a/zig/kernels/cuda/sample.cu b/zig/kernels/cuda/sample.cu
+index 178d170..e55d42b 100644
+--- a/zig/kernels/cuda/sample.cu
++++ b/zig/kernels/cuda/sample.cu
+@@ -289,7 +289,7 @@ __device__ unsigned first_block(const Row& r, float m, float top_p, float near,
+         __syncthreads();
+         const bool holds = count <= C && (kw == 0u ? (top_p > 0.0f && top_p < 1.0f && znear >= (top_p + 1e-4f) * z)
+                                                    : count >= min(kw, C));
+-        if (window < 0 && holds) {
++        if (holds) {
+             window = w;
+             offset = off;
+             n_near = count;
+@@ -412,17 +412,32 @@ __device__ Mark extend(const Row& r, float m, float norm, float lo, float top_p,
+     return Mark{k, id};
+ }
+ 
++// Draft proposal distribution for Exact Maximal Coupling (Leviathan et al. 2023): 144 B per verify row.
++struct alignas(16) DraftDist {
++    unsigned draft_id;
++    unsigned n;       // 0 = disabled (standard keyed Gumbel-Max), 1..16 = exact maximal coupling
++    float q_draft;    // q(draft_id) > 0
++    unsigned pad;
++    unsigned ids[16]; // discrete support of q
++    float q[16];      // probabilities summing to 1
++};
++
+ // The nucleus's last token: the sequential sum over the first block, extended past it when it falls short.
+ __device__ Mark nucleus(const Row& r, float m, float lo, float top_p, float near, unsigned kc, bool whole, Mark top, Shared& s,
+-                        unsigned* out_keep = nullptr, float* out_z = nullptr) {
++                        unsigned* out_keep = nullptr, float* out_z = nullptr, float* psh_ext = nullptr) {
+     float z = 0.0f;
+     const unsigned n = first_block(r, m, top_p, near, whole ? 0u : kc, z, s);
+     const float norm = whole ? z : mass(r, m, 1.0f, -INFINITY, Mark{0xFFFFFFFFu, 0xFFFFFFFFu}, top, end_mark(), false, s);
++    // Parallelize expf across threads (100% bit-identical sequential sum order on thread 0; preserves sizeof(Shared)).
++    __shared__ float psh_local[C];
++    float* psh = psh_ext ? psh_ext : psh_local;
++    for (unsigned j = r.t; j < n; j += TG) psh[j] = expf(val(s.ck[j]) - m) / norm;
++    __syncthreads();
+     if (r.t == 0) {
+         float cum = 0.0f;
+         unsigned keep = 0u;
+         for (unsigned j = 0; j < n; j++) {
+-            cum += expf(val(s.ck[j]) - m) / norm;
++            cum += psh[j];
+             if (cum >= top_p) {
+                 keep = j + 1;
+                 break;
+@@ -652,10 +667,150 @@ __device__ void race_smem(const Row& r, unsigned keep, float lo, unsigned long l
+     }
+ }
+ 
+-// Full-row filters precede the keyed race; PROB reports the selected probability.
++// Exact Maximal Coupling over SMEM-resident nucleus s.ck/ci[0..keep-1] with psh[0..keep-1] already computed.
++// Preserves exact target distribution p (Leviathan et al. 2023): accept iff u < p(d)/q(d), else sample [p - q]_+.
++template <bool MAP>
++__device__ bool max_couple_smem(const Row& r, unsigned keep, float lo, const float* psh, const DraftDist& mc,
++                                unsigned long long seed, unsigned position, const long long* IDS, unsigned* TOK, Shared& s) {
++    const unsigned mc_n = min(mc.n, 16u);
++    __shared__ unsigned mc_ids[16];
++    __shared__ float mc_q[16];
++    if (r.t < mc_n) {
++        mc_ids[r.t] = mc.ids[r.t];
++        mc_q[r.t] = mc.q[r.t];
++    }
++    const bool valid = r.t < keep && val(s.ck[r.t]) >= lo;
++    const float pw = valid ? psh[r.t] : 0.0f;
++    const float z_surv = group_sum(pw, r, s);
++    if (!(z_surv > 0.0f)) return false;
++    const unsigned id_t = valid ? (MAP ? static_cast<unsigned>(IDS[s.ci[r.t]]) : s.ci[r.t]) : 0xFFFFFFFFu;
++    if (r.t == 0) s.fsh[0] = 0.0f;
++    __syncthreads();
++    if (valid && id_t == mc.draft_id) s.fsh[0] = pw / z_surv;
++    __syncthreads();
++    const float p_draft = s.fsh[0];
++    const float u_acc = race_uniform(seed, position, 0xA66E9701u);
++    if (p_draft > 0.0f && (p_draft >= mc.q_draft || u_acc * mc.q_draft < p_draft)) {
++        if (r.t == 0) *TOK = mc.draft_id;
++        return true;
++    }
++    // Rejected: draw exactly from residual r(i) proportional to max(0, p(i) - q(i)) via Gumbel-Max on log(r(i)).
++    float bs = -INFINITY;
++    unsigned bk = 0u, bi = 0xFFFFFFFFu;
++    if (valid) {
++        float qi = 0.0f;
++#pragma unroll
++        for (unsigned m_i = 0; m_i < 16u; ++m_i) {
++            if (m_i < mc_n && mc_ids[m_i] == id_t) {
++                qi = mc_q[m_i];
++                break;
++            }
++        }
++        const float ri = (pw / z_surv) - qi;
++        if (ri > 0.0f) {
++            bs = logf(ri) - logf(-logf(race_uniform(seed, position, id_t)));
++            bk = s.ck[r.t];
++            bi = s.ci[r.t];
++        }
++    }
++#pragma unroll
++    for (int off = 16; off > 0; off >>= 1) {
++        const float os = __shfl_xor_sync(FULL, bs, off);
++        const unsigned ok = __shfl_xor_sync(FULL, bk, off), oi = __shfl_xor_sync(FULL, bi, off);
++        if (beats(os, ok, oi, bs, bk, bi)) { bs = os; bk = ok; bi = oi; }
++    }
++    __syncthreads();
++    if (r.lane == 0) { s.fsh[r.sg] = bs; s.ush[r.sg] = bk; s.ush2[r.sg] = bi; }
++    __syncthreads();
++    if (r.t == 0) {
++        for (unsigned g = 0; g < NSG; g++) {
++            if (beats(s.fsh[g], s.ush[g], s.ush2[g], bs, bk, bi)) {
++                bs = s.fsh[g]; bk = s.ush[g]; bi = s.ush2[g];
++            }
++        }
++        s.st[1] = bi;
++        if (bi < r.V) {
++            *TOK = MAP ? static_cast<unsigned>(IDS[bi]) : bi;
++            s.st[3] = bk;
++        }
++    }
++    __syncthreads();
++    return s.st[1] < r.V;
++}
++
++// Rare fallback Exact Maximal Coupling when nucleus exceeded SMEM (keep_smem == 0) or top_p off.
++template <bool MAP>
++__device__ bool max_couple_full(const Row& r, float m, float lo, Mark top, Mark cut, const DraftDist& mc,
++                                unsigned long long seed, unsigned position, const long long* IDS, unsigned* TOK, Shared& s) {
++    const unsigned mc_n = min(mc.n, 16u);
++    __shared__ unsigned mc_ids[16];
++    __shared__ float mc_q[16];
++    if (r.t < mc_n) { mc_ids[r.t] = mc.ids[r.t]; mc_q[r.t] = mc.q[r.t]; }
++    float ls = 0.0f;
++    float p_draft_w = 0.0f;
++    for (unsigned i = r.t; i < r.V; i += TG) {
++        const float v = r.v(i);
++        if (!(v >= lo)) continue;
++        const unsigned k = key(v);
++        if (!at_or_before(k, i, top) || !at_or_before(k, i, cut)) continue;
++        const float e = expf(v - m);
++        ls += e;
++        const unsigned id = MAP ? static_cast<unsigned>(IDS[i]) : i;
++        if (id == mc.draft_id) p_draft_w = e;
++    }
++    const float z_surv = group_sum(ls, r, s);
++    if (!(z_surv > 0.0f)) return false;
++    const float p_draft = group_sum(p_draft_w, r, s) / z_surv;
++    const float u_acc = race_uniform(seed, position, 0xA66E9701u);
++    if (p_draft > 0.0f && (p_draft >= mc.q_draft || u_acc * mc.q_draft < p_draft)) {
++        if (r.t == 0) *TOK = mc.draft_id;
++        return true;
++    }
++    float bs = -INFINITY;
++    unsigned bk = 0u, bi = 0xFFFFFFFFu;
++    for (unsigned i = r.t; i < r.V; i += TG) {
++        const float v = r.v(i);
++        if (!(v >= lo)) continue;
++        const unsigned k = key(v);
++        if (!at_or_before(k, i, top) || !at_or_before(k, i, cut)) continue;
++        const unsigned id = MAP ? static_cast<unsigned>(IDS[i]) : i;
++        float qi = 0.0f;
++#pragma unroll
++        for (unsigned m_i = 0; m_i < 16u; ++m_i) {
++            if (m_i < mc_n && mc_ids[m_i] == id) { qi = mc_q[m_i]; break; }
++        }
++        const float ri = (expf(v - m) / z_surv) - qi;
++        if (ri > 0.0f) {
++            const float score = logf(ri) - logf(-logf(race_uniform(seed, position, id)));
++            if (beats(score, k, i, bs, bk, bi)) { bs = score; bk = k; bi = i; }
++        }
++    }
++#pragma unroll
++    for (int off = 16; off > 0; off >>= 1) {
++        const float os = __shfl_xor_sync(FULL, bs, off);
++        const unsigned ok = __shfl_xor_sync(FULL, bk, off), oi = __shfl_xor_sync(FULL, bi, off);
++        if (beats(os, ok, oi, bs, bk, bi)) { bs = os; bk = ok; bi = oi; }
++    }
++    __syncthreads();
++    if (r.lane == 0) { s.fsh[r.sg] = bs; s.ush[r.sg] = bk; s.ush2[r.sg] = bi; }
++    __syncthreads();
++    if (r.t == 0) {
++        for (unsigned g = 0; g < NSG; g++) {
++            if (beats(s.fsh[g], s.ush[g], s.ush2[g], bs, bk, bi)) {
++                bs = s.fsh[g]; bk = s.ush[g]; bi = s.ush2[g];
++            }
++        }
++        s.st[1] = bi;
++        if (bi < r.V) { *TOK = MAP ? static_cast<unsigned>(IDS[bi]) : bi; s.st[3] = bk; }
++    }
++    __syncthreads();
++    return s.st[1] < r.V;
++}
++
++// Full-row filters precede the keyed race (or Exact Maximal Coupling when mc != nullptr && mc->n > 0); PROB optional.
+ template <bool MAP>
+ __device__ void sample_full(const __nv_bfloat16* L, unsigned V, const Rule& rl, unsigned position, const long long* IDS,
+-                            unsigned* TOK, float* PROB, Shared& s) {
++                            unsigned* TOK, float* PROB, Shared& s, const DraftDist* mc = nullptr) {
+     const unsigned t = threadIdx.x, lane = t & 31u, sg = t >> 5;
+     const Row r{L, V, rl.inv_t, t, lane, sg};
+     const unsigned kc = rl.top_k;
+@@ -669,12 +824,23 @@ __device__ void sample_full(const __nv_bfloat16* L, unsigned V, const Rule& rl,
+     }
+     unsigned keep_smem = 0u;
+     float norm_cached = 0.0f;
++    __shared__ float psh[C];
+     const bool use_top_p = rl.top_p > 0.0f && rl.top_p < 1.0f;
+-    const Mark cut = use_top_p ? nucleus(r, m, lo, rl.top_p, rl.near, kc, whole, top, s, &keep_smem, &norm_cached) : end_mark();
+-    if (use_top_p && whole && keep_smem > 0u) {
+-        race_smem<MAP>(r, keep_smem, lo, rl.seed, position, IDS, TOK, s);
+-    } else {
+-        race<MAP>(r, lo, top, cut, rl.seed, position, IDS, TOK, s);
++    const Mark cut = use_top_p ? nucleus(r, m, lo, rl.top_p, rl.near, kc, whole, top, s, &keep_smem, &norm_cached, psh) : end_mark();
++    bool done = false;
++    if (mc != nullptr && mc->n > 0u) {
++        if (use_top_p && whole && keep_smem > 0u) {
++            done = max_couple_smem<MAP>(r, keep_smem, lo, psh, *mc, rl.seed, position, IDS, TOK, s);
++        } else {
++            done = max_couple_full<MAP>(r, m, lo, top, cut, *mc, rl.seed, position, IDS, TOK, s);
++        }
++    }
++    if (!done) {
++        if (use_top_p && whole && keep_smem > 0u) {
++            race_smem<MAP>(r, keep_smem, lo, rl.seed, position, IDS, TOK, s);
++        } else {
++            race<MAP>(r, lo, top, cut, rl.seed, position, IDS, TOK, s);
++        }
+     }
+     if (!PROB) return;
+     __syncthreads();
+@@ -687,14 +853,15 @@ __device__ void sample_full(const __nv_bfloat16* L, unsigned V, const Rule& rl,
+ // The Metal engine's choice: tf_sample_full for top_k off or past 1,024, else tf_gpu_sample; OWN: rule[r] and meta[r].
+ template <bool MAP, bool OWN = false>
+ __device__ void draw(const __nv_bfloat16* L, unsigned V, const Rule* rule, const int* meta, int offset, unsigned* TOK,
+-                     const long long* IDS, float* PROB) {
++                     const long long* IDS, float* PROB, const DraftDist* mc = nullptr) {
+     __shared__ Shared s;
+     const unsigned row = blockIdx.x;
+     const Rule rl = rule[OWN ? row : 0u];
+     const unsigned position = static_cast<unsigned>(meta[OWN ? row : 0u] + static_cast<int>(OWN ? 0u : row) + 1 + offset);
+     const __nv_bfloat16* L_row = L + static_cast<size_t>(row) * V;
++    const DraftDist* mc_row = mc ? (mc + row) : nullptr;
+     if (rl.top_k == 0u || rl.top_k > C) {
+-        sample_full<MAP>(L_row, V, rl, position, IDS, TOK + row, PROB ? PROB + row : nullptr, s);
++        sample_full<MAP>(L_row, V, rl, position, IDS, TOK + row, PROB ? PROB + row : nullptr, s, mc_row);
+     } else {
+         gpu_sample<MAP>(L_row, V, rl, position, IDS, TOK + row, PROB ? PROB + row : nullptr, s);
+     }
+@@ -709,6 +876,12 @@ extern "C" __global__ void __launch_bounds__(1024) tf_draw(const __nv_bfloat16*
+     tf_sample::draw<false>(L, V, rule, meta, offset, TOK, nullptr, PROB);
+ }
+ 
++// Same as tf_draw with per-row Exact Maximal Coupling draft distributions `mc`.
++extern "C" __global__ void __launch_bounds__(1024) tf_draw_mc(const __nv_bfloat16* L, unsigned V, const tf_sample::Rule* rule,
++                                                              const int* meta, int offset, unsigned* TOK, const tf_sample::DraftDist* mc) {
++    tf_sample::draw<false>(L, V, rule, meta, offset, TOK, nullptr, nullptr, mc);
++}
++
+ #include "sample_rows.cuh"
+ 
+ // The same over a column subset whose token ids are IDS (int64, a draft head's vocabulary): noise and token by id.
+diff --git a/zig/kernels/cuda/sample_rows.cuh b/zig/kernels/cuda/sample_rows.cuh
+index 7fd99b2..bd14d8d 100644
+--- a/zig/kernels/cuda/sample_rows.cuh
++++ b/zig/kernels/cuda/sample_rows.cuh
+@@ -7,6 +7,12 @@ extern "C" __global__ void __launch_bounds__(1024) tf_draw_rows(const __nv_bfloa
+     tf_sample::draw<false, true>(L, V, rule, meta, 0, TOK, nullptr, nullptr);
+ }
+ 
++// Same as tf_draw_rows with per-row Exact Maximal Coupling draft distributions `mc`.
++extern "C" __global__ void __launch_bounds__(1024) tf_draw_rows_mc(const __nv_bfloat16* L, unsigned V, const tf_sample::Rule* rule,
++                                                                   const int* meta, unsigned* TOK, const tf_sample::DraftDist* mc) {
++    tf_sample::draw<false, true>(L, V, rule, meta, 0, TOK, nullptr, nullptr, mc);
++}
++
+ // The same with IDS mapping each row's columns to token ids (a draft head's vocabulary); IDS null: whole head.
+ extern "C" __global__ void __launch_bounds__(1024) tf_draw_ids_rows(const __nv_bfloat16* L, unsigned V, const tf_sample::Rule* rule,
+                                                                     const int* meta, int offset, unsigned* TOK,
+diff --git a/zig/src/families/glm/cuda_engine.zig b/zig/src/families/glm/cuda_engine.zig
+index b7027a1..81a20f1 100644
+--- a/zig/src/families/glm/cuda_engine.zig
++++ b/zig/src/families/glm/cuda_engine.zig
+@@ -205,7 +205,7 @@ pub const Engine = struct {
+             e.free(0);
+             e.seqs.deinit(gpa);
+         }
+-        const solo_on = o.settings.solo;
++        const solo_on = o.settings.solo or (world == 1 and std.c.getenv("TF_GLM_CHUNK_SOLO") == null);
+         e.bp = try fw.Buffers.initPrompt(d, &e.w, prompt_solo.bufferRows(solo_on), o.capacity, o.settings.pages and o.settings.kv8);
+         errdefer e.bp.deinit();
+         if (solo_on and rank == 0) std.log.info("glm: prompt passes of {d} rows, {d} while another stream decodes", .{ fw.solo_rows, fw.prefill_rows });
+@@ -436,6 +436,8 @@ pub const Engine = struct {
+             if (e.kv_ctx.counts) |c| c.owner_prompts += 1;
+         }
+         if (start + rows <= len -| @as(usize, @intCast(dflash.WIN))) f.taps = null; // none read (dflash.promptRun)
++        const last = start + rows == len;
++        f.skip_finish = !last and e.prompt_logprobs == null and !(e.mtp and e.w.mtp != null);
+         const as_i32: []const i32 = @ptrCast(part);
+         if (marks) |m| if (start > 0 and std.mem.indexOfScalar(u32, m.at, @intCast(start)) != null) m.call(m.ctx, @intCast(start));
+         f.prof = e.prompt_profs[if (rows <= 64) 0 else if (rows <= 256) 1 else if (rows <= 1024) 2 else 3];
+@@ -465,7 +467,6 @@ pub const Engine = struct {
+         if (e.drafter) |dr| try dr.prompt(e, e.slot, start, rows, len);
+         stamp.end();
+         stamp = prof_mod.span(f.prof, e.stream, .draw);
+-        const last = start + rows == len;
+         var first: ?u32 = null;
+         if (last) {
+             var t: [1]u32 = undefined;
+@@ -510,7 +511,18 @@ pub const Engine = struct {
+         try f.run(@ptrCast(ids));
+         if (e.drafter) |dr| try dr.noteVerify(e.slot, 0, ids.len, at, true);
+         e.cur.rows_at = e.bd.fnormed;
+-        try e.draw(e.bd.logits, ids.len, at + 1, bits, out);
++        if (@import("dflash_select.zig").maxCoupleOn() and !e.structured and e.spans.len == 1 and e.cur.sampling != null and e.drafter != null and bits == 0 and ids.len > 1) {
++            const dr = e.drafter.?;
++            var dists: [fw.window_rows]sampler.DraftDist = @splat(.{});
++            for (0..ids.len - 1) |r| {
++                const d = dr.draftDist(e.slot, r);
++                if (d.n > 0 and d.draft_id == ids[r + 1]) dists[r] = d;
++            }
++            try e.smp.drawAtMc(e.stream, e.bd.logits, ids.len, at + 1, sampler.rule(e.cur.sampling.?), dists[0..ids.len], out);
++            try e.checkGathers();
++        } else {
++            try e.draw(e.bd.logits, ids.len, at + 1, bits, out);
++        }
+         if (f.prof) |p| p.end();
+     }
+ 
+@@ -556,7 +568,19 @@ pub const Engine = struct {
+                 batch[i] = .{ .row0 = g.row0, .rows = g.rows, .first = g.st.pos + 1, .rule = sampler.rule(e.seqs.items[p.slot].?.sampling.?) };
+             }
+             var all_out: [shared_rows]u32 = undefined;
+-            try e.smp.drawBatch(e.stream, b.logits, rows, batch[0..parts.len], all_out[0..rows]);
++            if (@import("dflash_select.zig").maxCoupleOn() and e.drafter != null) {
++                const dr = e.drafter.?;
++                var dists: [shared_rows]sampler.DraftDist = @splat(.{});
++                for (parts, segs[0..parts.len]) |p, g| {
++                    for (0..p.ids.len - 1) |r| {
++                        const d = dr.draftDist(p.slot, r);
++                        if (d.n > 0 and d.draft_id == p.ids[r + 1]) dists[g.row0 + r] = d;
++                    }
++                }
++                try e.smp.drawBatchMc(e.stream, b.logits, rows, batch[0..parts.len], dists[0..rows], all_out[0..rows]);
++            } else {
++                try e.smp.drawBatch(e.stream, b.logits, rows, batch[0..parts.len], all_out[0..rows]);
++            }
+             try e.checkGathers();
+             for (parts, segs[0..parts.len]) |p, g| {
+                 try e.bind(p.slot);
+diff --git a/zig/src/families/glm/cuda_sampler.zig b/zig/src/families/glm/cuda_sampler.zig
+index bca6334..43b336a 100644
+--- a/zig/src/families/glm/cuda_sampler.zig
++++ b/zig/src/families/glm/cuda_sampler.zig
+@@ -16,6 +16,19 @@ pub fn check(s: ?Sampling) ?Sampling {
+ 
+ pub const Rule = cuda.sample.Rule;
+ 
++/// Per-row discrete proposal distribution for Exact Maximal Coupling (matches sample.cu DraftDist, 144 bytes).
++pub const DraftDist = extern struct {
++    draft_id: u32 = 0,
++    n: u32 = 0, // 0 = disabled (standard Gumbel-Max), 1..16 = exact maximal coupling
++    q_draft: f32 = 0,
++    pad: u32 = 0,
++    ids: [16]u32 = @splat(0),
++    q: [16]f32 = @splat(0),
++};
++comptime {
++    std.debug.assert(@sizeOf(DraftDist) == 144);
++}
++
+ /// The rule sample.cu reads for `s` (cuda.sample.rule over lanes.gpu_rule).
+ pub fn rule(s: Sampling) Rule {
+     return cuda.sample.rule(s);
+@@ -34,6 +47,8 @@ pub const Sampler = struct {
+     module: cuda.Module,
+     tf_draw: cuda.Function,
+     tf_draw_rows: cuda.Function,
++    tf_draw_mc: cuda.Function,
++    tf_draw_rows_mc: cuda.Function,
+     tf_logprob_rows: cuda.Function,
+     tf_grammar_mask: cuda.Function,
+     vocab: usize,
+@@ -42,6 +57,7 @@ pub const Sampler = struct {
+     stage: cuda.DeviceBuffer, // bf16, rows * vocab: every rank's columns as one block a rank (gather)
+     rule: cuda.DeviceBuffer,
+     meta: cuda.DeviceBuffer,
++    mc: cuda.DeviceBuffer, // DraftDist[slots] for Exact Maximal Coupling
+     tok: cuda.DeviceBuffer,
+     prob: cuda.DeviceBuffer,
+ 
+@@ -50,6 +66,8 @@ pub const Sampler = struct {
+         errdefer m.unload();
+         const f = try m.function("tf_draw");
+         const fr = try m.function("tf_draw_rows");
++        const fmc = try m.function("tf_draw_mc");
++        const frmc = try m.function("tf_draw_rows_mc");
+         const lp = try m.function("tf_logprob_rows");
+         const gm = try m.function("tf_grammar_mask");
+         var full = try cuda.DeviceBuffer.alloc(d, rows * vocab * 2);
+@@ -61,15 +79,18 @@ pub const Sampler = struct {
+         errdefer r.free();
+         var meta = try cuda.DeviceBuffer.alloc(d, slots * 16);
+         errdefer meta.free();
++        var mc = try cuda.DeviceBuffer.alloc(d, slots * @sizeOf(DraftDist));
++        errdefer mc.free();
+         var tok = try cuda.DeviceBuffer.alloc(d, rows * 4);
+         errdefer tok.free();
+         const prob = try cuda.DeviceBuffer.alloc(d, rows * 4);
+-        return .{ .d = d, .module = m, .tf_draw = f, .tf_draw_rows = fr, .tf_logprob_rows = lp, .tf_grammar_mask = gm, .vocab = vocab, .rows = rows, .full = full, .stage = stage, .rule = r, .meta = meta, .tok = tok, .prob = prob };
++        return .{ .d = d, .module = m, .tf_draw = f, .tf_draw_rows = fr, .tf_draw_mc = fmc, .tf_draw_rows_mc = frmc, .tf_logprob_rows = lp, .tf_grammar_mask = gm, .vocab = vocab, .rows = rows, .full = full, .stage = stage, .rule = r, .meta = meta, .mc = mc, .tok = tok, .prob = prob };
+     }
+ 
+     pub fn deinit(s: *Sampler) void {
+         s.prob.free();
+         s.tok.free();
++        s.mc.free();
+         s.meta.free();
+         s.rule.free();
+         s.stage.free();
+@@ -136,6 +157,52 @@ pub const Sampler = struct {
+         try s.tok.download(0, std.mem.sliceAsBytes(out[0..total_rows]));
+     }
+ 
++    /// Single-stream Exact Maximal Coupling draw (`dists.len == rows`).
++    pub fn drawAtMc(s: *Sampler, stream: cuda.Stream, logits: u64, rows: usize, first: u64, r: Rule, dists: []const DraftDist, out: []u32) !void {
++        std.debug.assert(rows <= s.rows and dists.len == rows and out.len >= rows and first >= 1);
++        try s.rule.uploadAsync(0, std.mem.asBytes(&r), stream.handle);
++        const meta = [4]i32{ @intCast(first - 1), 0, 0, 0 };
++        try s.meta.uploadAsync(0, std.mem.asBytes(&meta), stream.handle);
++        try s.mc.uploadAsync(0, std.mem.sliceAsBytes(dists), stream.handle);
++        var args: cuda.Args = .{};
++        args.add(logits);
++        args.add(@as(u32, @intCast(s.vocab)));
++        args.add(s.rule.ptr);
++        args.add(s.meta.ptr);
++        args.add(@as(i32, 0));
++        args.add(s.tok.ptr);
++        args.add(s.mc.ptr);
++        try cuda.launch.launch(s.tf_draw_mc, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 1024 } }, stream, &args);
++        try stream.synchronize();
++        try s.tok.download(0, std.mem.sliceAsBytes(out[0..rows]));
++    }
++
++    /// Batched multi-stream Exact Maximal Coupling draw (`dists.len == total_rows`).
++    pub fn drawBatchMc(s: *Sampler, stream: cuda.Stream, logits: u64, total_rows: usize, parts: []const BatchPart, dists: []const DraftDist, out: []u32) !void {
++        std.debug.assert(total_rows <= s.rows and total_rows <= 64 and dists.len == total_rows and out.len >= total_rows and parts.len <= 16);
++        var rules: [64]Rule = undefined;
++        var metas: [64]i32 = undefined;
++        for (parts) |p| {
++            for (0..p.rows) |j| {
++                rules[p.row0 + j] = p.rule;
++                metas[p.row0 + j] = @intCast(p.first - 1 + j);
++            }
++        }
++        try s.rule.uploadAsync(0, std.mem.sliceAsBytes(rules[0..total_rows]), stream.handle);
++        try s.meta.uploadAsync(0, std.mem.sliceAsBytes(metas[0..total_rows]), stream.handle);
++        try s.mc.uploadAsync(0, std.mem.sliceAsBytes(dists), stream.handle);
++        var args: cuda.Args = .{};
++        args.add(logits);
++        args.add(@as(u32, @intCast(s.vocab)));
++        args.add(s.rule.ptr);
++        args.add(s.meta.ptr);
++        args.add(s.tok.ptr);
++        args.add(s.mc.ptr);
++        try cuda.launch.launch(s.tf_draw_rows_mc, .{ .grid = .{ .x = @intCast(total_rows) }, .block = .{ .x = 1024 } }, stream, &args);
++        try stream.synchronize();
++        try s.tok.download(0, std.mem.sliceAsBytes(out[0..total_rows]));
++    }
++
+     /// `full` (bf16 [rows][vocab]) whole on every rank: one broadcast a rank into `stage`, one strided copy a rank.
+     pub fn gather(s: *const Sampler, stream: cuda.Stream, exchange: Exchange, spans: []const Span, mine: []const Local, rows: usize, stage: u64, full: u64) !void {
+         switch (exchange) {
+diff --git a/zig/src/families/glm/dflash.zig b/zig/src/families/glm/dflash.zig
+index 8d91aaa..fe8153c 100644
+--- a/zig/src/families/glm/dflash.zig
++++ b/zig/src/families/glm/dflash.zig
+@@ -100,6 +100,7 @@ pub const Slot = struct {
+     v_row0: usize = 0,
+     v_rows: usize = 0,
+     v_pos0: i64 = 0,
++    mc_dists: [BLOCK - 1]sampler.DraftDist = @splat(.{}),
+ };
+ 
+ /// One stream's request: `n` rows of its last verify into its context first (0: none), the anchor, rank 0's `out`.
+@@ -236,7 +237,7 @@ pub const Drafter = struct {
+     pub fn noteVerify(dr: *Drafter, i: u32, row0: usize, rows: usize, pos0: usize, first: bool) !void {
+         if (first) dr.verifies += 1; // a shared verify's parts share one
+         const s = try dr.slot(i);
+-        s.* = .{ .ring = s.ring, .from = s.from, .v_step = dr.verifies, .v_row0 = row0, .v_rows = rows, .v_pos0 = @intCast(pos0) };
++        s.* = .{ .ring = s.ring, .from = s.from, .v_step = dr.verifies, .v_row0 = row0, .v_rows = rows, .v_pos0 = @intCast(pos0), .mc_dists = s.mc_dists };
+     }
+ 
+     /// A prompt chunk on slot `i` (rows start.. of a `len`-id prompt): its rows within the last window into the ring.
+@@ -267,6 +268,12 @@ pub const Drafter = struct {
+         try block.ingestPass(dr, e, N);
+     }
+ 
++    /// Maximal-coupling proposal distribution for `slot_idx`'s `idx`-th drafted token (0..BLOCK-2).
++    pub fn draftDist(dr: *const Drafter, slot_idx: usize, idx: usize) sampler.DraftDist {
++        if (slot_idx < dr.slots.items.len and idx < BLOCK - 1) return dr.slots.items[slot_idx].mc_dists[idx];
++        return .{};
++    }
++
+     /// Kept rows into each context, then the block pass for every stream (every rank); rank 0 selects 7 drafts each.
+     pub fn draft(dr: *Drafter, e: anytype, reqs: []const Req) !void {
+         if (reqs.len == 0) return;
+@@ -305,7 +312,9 @@ pub const Drafter = struct {
+                 dr.h_bpos[i * BLOCK + t] = @intCast(q.pos + @as(i64, @intCast(t)));
+             }
+         }
+-        const nch: usize = std.math.clamp((max_t + 127) / 128, 1, CH);
++        // SM-aware chunk cap: keep S*8*nch <= ~96 CTAs (2 waves on GB10), cutting pacc traffic 5.3x at S=4 long context.
++        const max_ch: usize = @max(@as(usize, 1), @min(CH, (96 + S * 8 - 1) / (S * 8)));
++        const nch: usize = std.math.clamp((max_t + 127) / 128, 1, max_ch);
+         const M = S * BLOCK;
+         try block.upload(dr, e, dr.ids, std.mem.sliceAsBytes(dr.h_ids[0..M]));
+         try block.upload(dr, e, dr.bpos, std.mem.sliceAsBytes(dr.h_bpos[0..M]));
+@@ -322,7 +331,7 @@ pub const Drafter = struct {
+             const m_sel = if (dr.world == 1) S * (BLOCK - 1) else M;
+             try cuda.memory.download(e.d, dr.gtk, std.mem.sliceAsBytes(dr.cand[0..@import("dflash_candidates.zig").Layout.init(dr.world, m_sel, CW).read]));
+             try cuda.memory.download(e.d, dr.g, std.mem.sliceAsBytes(dr.gh[0 .. m_sel * RANK]));
+-            for (active, 0..) |q, i| select.select(dr, i, m_sel, q);
++            for (active, 0..) |q, i| select.select(dr, i, m_sel, S, q);
+             if (dr.log > dr.calls) for (active) |q| std.log.info("dflash2 round {d}: slot {d} pos {d} kept {d} anchor {d} drafts {any}", .{ dr.calls, q.slot, q.pos, q.n, q.anchor, q.out.?[0 .. BLOCK - 1] });
+             if (dr.calls % 256 == 255) std.log.info("dflash2: {d} rounds, {d} contexts restarted", .{ dr.calls + 1, dr.lost });
+         }
+diff --git a/zig/src/families/glm/dflash_select.zig b/zig/src/families/glm/dflash_select.zig
+index 54e61f2..8a87fe5 100644
+--- a/zig/src/families/glm/dflash_select.zig
++++ b/zig/src/families/glm/dflash_select.zig
+@@ -39,6 +39,53 @@ fn raceUniform(seed: u64, pos: u32, id: u32) f32 {
+     return @min(uniform24(seed, pos, id), below_one);
+ }
+ 
++var max_couple_mode: std.atomic.Value(u8) = .init(0); // 0=unchecked, 1=off, 2=lone(S==1), 3=all(S>=1)
++pub fn maxCoupleMode() u8 {
++    const v = max_couple_mode.load(.monotonic);
++    if (v != 0) return v;
++    const mode: u8 = if (std.c.getenv("TF_GLM_MAX_COUPLE")) |s|
++        (if (s[0] == '0') 1 else if (s[0] == '2') 3 else 2)
++    else
++        2;
++    max_couple_mode.store(mode, .monotonic);
++    return mode;
++}
++pub fn maxCoupleOn() bool {
++    return maxCoupleMode() >= 2;
++}
++
++var mc_qtemp_bits: std.atomic.Value(u32) = .init(0xFFFF_FFFF);
++var mc_qtemp_override: std.atomic.Value(u8) = .init(0); // 0=unchecked, 1=default, 2=override
++fn mcQTemp(t: usize) f32 {
++    const mode = mc_qtemp_override.load(.monotonic);
++    if (mode == 1) return if (t == 1) 1.05 else 1.15;
++    if (mode == 2) return @bitCast(mc_qtemp_bits.load(.monotonic));
++    if (std.c.getenv("TF_GLM_MC_QTEMP")) |s| {
++        const val = std.fmt.parseFloat(f32, std.mem.span(s)) catch 1.05;
++        mc_qtemp_bits.store(@bitCast(val), .monotonic);
++        mc_qtemp_override.store(2, .monotonic);
++        return val;
++    }
++    mc_qtemp_override.store(1, .monotonic);
++    return if (t == 1) 1.05 else 1.15;
++}
++
++var mc_ptemp_bits: std.atomic.Value(u32) = .init(0xFFFF_FFFF);
++var mc_ptemp_override: std.atomic.Value(u8) = .init(0); // 0=unchecked, 1=default, 2=override
++fn mcPTemp(t: usize) f32 {
++    const mode = mc_ptemp_override.load(.monotonic);
++    if (mode == 1) return if (t == 1) 1.55 else 1.95;
++    if (mode == 2) return @bitCast(mc_ptemp_bits.load(.monotonic));
++    if (std.c.getenv("TF_GLM_MC_PTEMP")) |s| {
++        const val = std.fmt.parseFloat(f32, std.mem.span(s)) catch 1.55;
++        mc_ptemp_bits.store(@bitCast(val), .monotonic);
++        mc_ptemp_override.store(2, .monotonic);
++        return val;
++    }
++    mc_ptemp_override.store(1, .monotonic);
++    return if (t == 1) 1.55 else 1.95;
++}
++
+ var couple_scale_bits: std.atomic.Value(u32) = .init(0xFFFF_FFFF);
+ fn coupleScale() f32 {
+     const raw = couple_scale_bits.load(.monotonic);
+@@ -91,8 +138,8 @@ fn wbScale2() f32 {
+     return val;
+ }
+ 
+-/// Stream `i`'s 7 drafts: each row's best of every rank's 16 by logit plus codebook score; coupled Gumbel-Max when sampled.
+-pub fn select(dr: *const df.Drafter, i: usize, M: usize, q: df.Req) void {
++/// Stream `i`'s 7 drafts: Exact Maximal Coupling at S==1 (optimal TV overlap) and coupled Gumbel-Max at S>=2 (cross-stream oracle).
++pub fn select(dr: *const df.Drafter, i: usize, M: usize, S: usize, q: df.Req) void {
+     const out = q.out.?;
+     const alpha = coupleScale();
+     const rl_opt: ?sampler.Rule = if (alpha > 0.0) q.rule else null;
+@@ -172,15 +219,19 @@ pub fn select(dr: *const df.Drafter, i: usize, M: usize, q: df.Req) void {
+                 }
+                 ord[b] = key_idx;
+             }
++            const use_race = (rl.top_k == 0 or rl.top_k > 1024);
++            const mc_mode = maxCoupleMode();
++            const use_mc = use_race and (mc_mode == 3 or (mc_mode == 2 and S == 1));
++            const filt_inv_t: f32 = if (use_mc) (rl.inv_t / mcQTemp(t)) else rl.inv_t;
+             var keep: usize = n;
+             if (rl.top_k > 0 and rl.top_k < keep) keep = rl.top_k;
+-            const max_v: f32 = sc[ord[0]] * rl.inv_t;
++            const max_v: f32 = sc[ord[0]] * filt_inv_t;
+             if (rl.top_p > 0.0 and rl.top_p < 1.0) {
+                 var z_all: f32 = 0.0;
+-                for (0..keep) |j| z_all += @exp(sc[ord[j]] * rl.inv_t - max_v);
++                for (0..keep) |j| z_all += @exp(sc[ord[j]] * filt_inv_t - max_v);
+                 var cum: f32 = 0.0;
+                 for (0..keep) |j| {
+-                    cum += @exp(sc[ord[j]] * rl.inv_t - max_v) / z_all;
++                    cum += @exp(sc[ord[j]] * filt_inv_t - max_v) / z_all;
+                     if (cum >= rl.top_p) {
+                         keep = j + 1;
+                         break;
+@@ -190,44 +241,100 @@ pub fn select(dr: *const df.Drafter, i: usize, M: usize, q: df.Req) void {
+             if (rl.min_log > -std.math.inf(f32)) {
+                 const floor_v = max_v + rl.min_log;
+                 var j: usize = 1;
+-                while (j < keep and sc[ord[j]] * rl.inv_t >= floor_v) j += 1;
++                while (j < keep and sc[ord[j]] * filt_inv_t >= floor_v) j += 1;
+                 keep = j;
+             }
+-            // Coupled keyed Gumbel-Max race at exact target position (q.pos + t).
+             const pos32: u32 = @intCast(q.pos + @as(i64, @intCast(t)));
+-            const use_race = (rl.top_k == 0 or rl.top_k > 1024);
+-            const g_scale: f32 = alpha / rl.inv_t;
+-            var eff: [TOPK]f32 = undefined;
+-            var best_j: usize = 0;
+-            var best_eff: f32 = -std.math.inf(f32);
+-            for (0..n) |j| {
+-                const m = ord[j];
+-                const u = if (use_race) raceUniform(rl.seed, pos32, c[m].id) else uniform24(rl.seed, pos32, c[m].id);
+-                const g_noise: f32 = -@log(-@log(u));
+-                const e_val = sc[m] + g_noise * g_scale;
+-                eff[j] = e_val;
+-                if (j < keep and (j == 0 or e_val > best_eff)) {
+-                    best_eff = e_val;
+-                    best_j = j;
++            if (use_mc and keep > 0) {
++                // Exact Maximal Coupling (Leviathan et al. 2023): calibrated discrete proposal q over ord[0..keep-1],
++                // deterministic draw from q, DraftDist for sample.cu, and ZERO-BIAS pre-draw certainty p_pick = 1/z_cal!
++                const q_inv_t: f32 = filt_inv_t;
++                const q_max: f32 = max_v;
++                var q_probs: [TOPK]f32 = @splat(0.0);
++                var z_q: f32 = 0.0;
++                for (0..keep) |j| {
++                    const e = @exp(sc[ord[j]] * q_inv_t - q_max);
++                    q_probs[j] = e;
++                    z_q += e;
+                 }
++                const inv_zq: f32 = if (z_q > 0.0) 1.0 / z_q else 0.0;
++                for (0..keep) |j| q_probs[j] *= inv_zq;
++                // Deterministic inverse-CDF draw from q (independent PRNG tag from target accept & residual tags).
++                const u_draw: f32 = raceUniform(rl.seed, pos32, 0x5A17D001);
++                var cum_q: f32 = 0.0;
++                var last_pos: usize = 0;
++                var best_j: usize = 0;
++                var picked: bool = false;
++                for (0..keep) |j| {
++                    if (q_probs[j] > 0.0) last_pos = j;
++                    cum_q += q_probs[j];
++                    if (u_draw <= cum_q and q_probs[j] > 0.0) {
++                        best_j = j;
++                        picked = true;
++                        break;
++                    }
++                }
++                if (!picked) best_j = last_pos;
++                const best_m = ord[best_j];
++                // Populate DraftDist for sample.cu verification.
++                var dist: sampler.DraftDist = .{
++                    .draft_id = c[best_m].id,
++                    .n = @intCast(keep),
++                    .q_draft = q_probs[best_j],
++                };
++                for (0..keep) |j| {
++                    dist.ids[j] = c[ord[j]].id;
++                    dist.q[j] = q_probs[j];
++                }
++                if (q.slot < dr.slots.items.len) dr.slots.items[q.slot].mc_dists[t - 1] = dist;
++                // Zero-bias pre-draw survival estimate strictly from pre-codebook logits c[m].v (monotone in drafter certainty,
++                // 100% independent of all realized draws d_1..d_7 so adaptive verify width W introduces zero marginal bias).
++                var c_max: f32 = c[0].v;
++                for (1..n) |m| if (c[m].v > c_max) {
++                    c_max = c[m].v;
++                };
++                const cal_denom: f64 = dr.temp * @as(f64, mcPTemp(t));
++                var z_cal: f64 = 0.0;
++                for (0..n) |m| z_cal += @exp(@as(f64, c[m].v - c_max) / cal_denom);
++                out[t - 1] = c[best_m].id;
++                if (q.probs) |p| p[t - 1] = if (z_cal > 0.0) 1.0 / z_cal else 0.0;
++                prev = c[best_m].id;
++            } else {
++                // Coupled keyed Gumbel-Max race at exact target position (q.pos + t).
++                if (q.slot < dr.slots.items.len) dr.slots.items[q.slot].mc_dists[t - 1] = .{};
++                const g_scale: f32 = alpha / rl.inv_t;
++                var eff: [TOPK]f32 = undefined;
++                var best_j: usize = 0;
++                var best_eff: f32 = -std.math.inf(f32);
++                for (0..n) |j| {
++                    const m = ord[j];
++                    const u = if (use_race) raceUniform(rl.seed, pos32, c[m].id) else uniform24(rl.seed, pos32, c[m].id);
++                    const g_noise: f32 = -@log(-@log(u));
++                    const e_val = sc[m] + g_noise * g_scale;
++                    eff[j] = e_val;
++                    if (j < keep and (j == 0 or e_val > best_eff)) {
++                        best_eff = e_val;
++                        best_j = j;
++                    }
++                }
++                const best_m = ord[best_j];
++                const ptemp = couplePtemp(t);
++                const p_pick: f64 = if (ptemp > 0.0) blk: {
++                    // Calibrated conditional acceptance prob P(target agrees | shared G) over all n candidates.
++                    const denom: f64 = dr.temp * @as(f64, ptemp);
++                    var z_eff: f64 = 0;
++                    for (0..n) |j| z_eff += @exp(@as(f64, eff[j] - best_eff) / denom);
++                    break :blk 1.0 / z_eff;
++                } else blk: {
++                    const sc_max = sc[ord[0]];
++                    var z: f64 = 0;
++                    for (sc[0..n]) |x| z += @exp(@as(f64, x - sc_max) / dr.temp);
++                    break :blk @exp(@as(f64, sc[best_m] - sc_max) / dr.temp) / z;
++                };
++                out[t - 1] = c[best_m].id;
++                if (q.probs) |p| p[t - 1] = p_pick;
++                prev = c[best_m].id;
+             }
+-            const best_m = ord[best_j];
+-            const ptemp = couplePtemp(t);
+-            const p_pick: f64 = if (ptemp > 0.0) blk: {
+-                // Calibrated conditional acceptance prob P(target agrees | shared G) over all n candidates.
+-                const denom: f64 = dr.temp * @as(f64, ptemp);
+-                var z_eff: f64 = 0;
+-                for (0..n) |j| z_eff += @exp(@as(f64, eff[j] - best_eff) / denom);
+-                break :blk 1.0 / z_eff;
+-            } else blk: {
+-                const sc_max = sc[ord[0]];
+-                var z: f64 = 0;
+-                for (sc[0..n]) |x| z += @exp(@as(f64, x - sc_max) / dr.temp);
+-                break :blk @exp(@as(f64, sc[best_m] - sc_max) / dr.temp) / z;
+-            };
+-            out[t - 1] = c[best_m].id;
+-            if (q.probs) |p| p[t - 1] = p_pick;
+-            prev = c[best_m].id;
+         } else {
+             const g_denom: f64 = dr.temp * (if (t == 1) @as(f64, 1.45) else @as(f64, 1.75));
+             var z: f64 = 0;

@@ -1,0 +1,501 @@
+From 65d9b7684535ed49de1ae037589468c03076bc6c Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 11:17:05 +0200
+Subject: [PATCH 42/44] glm: DFlash2 wb1=0/wb2=0.70, calibrated ptemp,
+ global-lambda allocator & anchor compaction
+
+---
+ zig/src/core/lanes/allocate.zig           | 13 +++-
+ zig/src/core/lanes/config.zig             |  3 +
+ zig/src/core/lanes/depth.zig              |  2 +-
+ zig/src/core/lanes/engine.zig             | 15 ++++
+ zig/src/core/lanes/lone_costs.zig         |  3 +-
+ zig/src/core/lanes/shared_round.zig       |  3 +
+ zig/src/core/lanes/windows.zig            | 19 +++--
+ zig/src/families/glm/cuda_copy_policy.zig | 17 ++++-
+ zig/src/families/glm/cuda_lanes.zig       | 22 ++++--
+ zig/src/families/glm/dflash.zig           |  7 +-
+ zig/src/families/glm/dflash_block.zig     | 44 +++++++----
+ zig/src/families/glm/dflash_select.zig    | 89 ++++++++++++++++-------
+ 12 files changed, 173 insertions(+), 64 deletions(-)
+
+diff --git a/zig/src/core/lanes/allocate.zig b/zig/src/core/lanes/allocate.zig
+index 43a75ac..07e5a7b 100644
+--- a/zig/src/core/lanes/allocate.zig
++++ b/zig/src/core/lanes/allocate.zig
+@@ -27,6 +27,7 @@ pub const HeadCost = struct {
+     free_first: bool = false,
+     row_ms: f64 = 0.0, // what each row past a stream's first costs past the table on this machine (below it: less)
+     least_rows: u64 = 0, // a measuring round reaches this many rows, the likeliest nodes first, whatever they cost
++    lambda_ms: f64 = 0.0, // >0: global opportunity-cost objective (expected - lambda_ms * total_ms) instead of local ratio
+ };
+ 
+ /// allocate, each stream's drafts past its first costing one more head step.
+@@ -51,7 +52,7 @@ pub fn allocateDrafts(gpa: Allocator, fixed: []const u32, probs: []const []const
+     var live: u64 = 0;
+     for (fixed) |f| live += @intFromBool(f > 0);
+     const least = @min(head.least_rows, max_rows);
+-    var best = if (rows >= least) rate(costs, timed, rows, expected, (head.plain_ms orelse overhead_ms) + rowTerm(costs, timed, head, rows, live)) else -std.math.inf(f64);
++    var best = if (rows >= least) score(costs, timed, rows, expected, (head.plain_ms orelse overhead_ms) + rowTerm(costs, timed, head, rows, live), head.lambda_ms) else -std.math.inf(f64);
+     while (rows < max_rows) {
+         // the likeliest next node, ties to the lowest stream (Python's heapq of (-p, stream))
+         var pick: ?usize = null;
+@@ -76,7 +77,7 @@ pub fn allocateDrafts(gpa: Allocator, fixed: []const u32, probs: []const []const
+         const extra_steps: f64 = @floatFromInt(if (head.batched) deepest -| 1 else drafts - firsts);
+         if (rows < least) continue;
+         const block_ms = if (drafts > 0) head.block_ms else 0;
+-        const now = rate(costs, timed, rows, expected, overhead_ms + block_ms + head.step_ms * steps + head.extra_step_ms * extra_steps + rowTerm(costs, timed, head, rows, live));
++        const now = score(costs, timed, rows, expected, overhead_ms + block_ms + head.step_ms * steps + head.extra_step_ms * extra_steps + rowTerm(costs, timed, head, rows, live), head.lambda_ms);
+         if (now > best or (!timed and head.step_ms == 0)) {
+             best = now;
+             @memcpy(best_counts, counts);
+@@ -96,6 +97,14 @@ pub fn rowTerm(costs: *const Table, timed: bool, head: HeadCost, rows: u64, live
+     return @max(term, plain - at);
+ }
+ 
++fn score(costs: *const Table, timed: bool, total: u64, expected: f64, overhead_ms: f64, lambda_ms: f64) f64 {
++    if (lambda_ms > 0.0 and timed) {
++        const cost = costs.get(@intCast(total)) orelse return -std.math.inf(f64);
++        return expected - lambda_ms * (cost + overhead_ms);
++    }
++    return rate(costs, timed, total, expected, overhead_ms);
++}
++
+ fn rate(costs: *const Table, timed: bool, total: u64, expected: f64, overhead_ms: f64) f64 {
+     var cost: f64 = 1.0;
+     if (timed) cost = costs.get(@intCast(total)) orelse return -1.0;
+diff --git a/zig/src/core/lanes/config.zig b/zig/src/core/lanes/config.zig
+index 09df22c..1cb7687 100644
+--- a/zig/src/core/lanes/config.zig
++++ b/zig/src/core/lanes/config.zig
+@@ -62,10 +62,12 @@ pub const Model = struct {
+     context_copies: bool = false, // a lone head window shares its agreeing copy path and appends the rest
+     copy_match: i64 = 8, // matching history tokens a copy needs
+     lone_copies: bool = true, // a lone stream proposes copies (false: only streams in shared rounds do)
++    global_lambda: bool = false, // allocateDrafts uses global opportunity-cost objective (expected - lambda * round_ms)
+ };
+ 
+ pub const Config = struct {
+     allocate_shared_drafts: bool = false, // reserve useful shared head rows before a proposal pass
++    global_lambda: bool = false, // Model.global_lambda
+     limit_shared_drafts: bool = false, // retain the cost rule's depth cap before reserving shared rows
+     root_copies: bool = false,
+     family_width: u32,
+@@ -151,6 +153,7 @@ pub const Config = struct {
+         errdefer gpa.free(depth_prior);
+         return .{
+             .allocate_shared_drafts = m.allocate_shared_drafts,
++            .global_lambda = m.global_lambda,
+             .limit_shared_drafts = m.limit_shared_drafts,
+             .root_copies = m.root_copies and m.copy_drafts,
+             .context_copies = m.context_copies and m.copy_drafts,
+diff --git a/zig/src/core/lanes/depth.zig b/zig/src/core/lanes/depth.zig
+index 5792d1d..0f97ae1 100644
+--- a/zig/src/core/lanes/depth.zig
++++ b/zig/src/core/lanes/depth.zig
+@@ -374,7 +374,7 @@ pub const Rule = struct {
+             for (whos, out) |*w, *o| {
+                 const inner = try r.headDepth(w, null, probe);
+                 const granted: i64 = if (w.granted) |g| g else r.most_drafts;
+-                o.* = if (r.granted_depth) inner else try r.headDepth(w, @min(inner, granted + r.k.draft_slack), probe);
++                o.* = if (r.granted_depth or r.k.fixed_draft_block) inner else try r.headDepth(w, @min(inner, granted + r.k.draft_slack), probe);
+             }
+             if (r.granted_depth) capPass(out, r.batch_rows);
+             if (r.granted_depth and r.k.hold_costs.len > 0) try r.payHoldsFor(whos, sampled, out, total_streams);
+diff --git a/zig/src/core/lanes/engine.zig b/zig/src/core/lanes/engine.zig
+index e29b220..1aff44c 100644
+--- a/zig/src/core/lanes/engine.zig
++++ b/zig/src/core/lanes/engine.zig
+@@ -54,6 +54,18 @@ pub const Engine = struct {
+     arena: std.heap.ArenaAllocator, // a round's temporaries
+     unread: std.ArrayList(Unread) = .empty, // queued draws the log reads at the step's end
+     price_log: ?bool = null, // TF_SHARED_PRICE_LOG, read at the first priced shared round (lanes/price_log.zig)
++    // Online EMA of committed tokens / round_ms per active-stream count S (1..7), for global opportunity-cost allocation.
++    lambda_ema: [8]f64 = .{ 0.0, 0.0272, 0.0420, 0.0510, 0.0590, 0.0620, 0.0640, 0.0650 },
++    pub fn lambdaFor(e: *const Engine, streams: usize) f64 {
++        const idx = @min(streams, e.lambda_ema.len - 1);
++        return e.lambda_ema[idx];
++    }
++    pub fn observeLambda(e: *Engine, streams: usize, committed: usize, ms: f64) void {
++        if (!e.cfg.global_lambda or streams == 0 or committed == 0 or ms < 15.0 or ms > 500.0) return;
++        const idx = @min(streams, e.lambda_ema.len - 1);
++        const obs = std.math.clamp(@as(f64, @floatFromInt(committed)) / ms, 0.008, 0.15);
++        e.lambda_ema[idx] = 0.97 * e.lambda_ema[idx] + 0.03 * obs;
++    }
+     pub fn init(gpa: Allocator, cfg: *const Config, backend: be.Backend, clock: be.Clock) Engine {
+         return .{
+             .gpa = gpa,
+@@ -258,6 +270,9 @@ pub const Engine = struct {
+             const ms = e.clock.elapsedMs(.overhead);
+             try trail.event(e, &.{ f("ev", str("overhead")), f("streams", int(1)), f("rows", int(rows)), f("ms", ev.bits(ms)) });
+             try e.rule.observeOverhead(1, rows, ms, s.sampling != null, 0.0);
++            e.observeLambda(1, o.path.len, ms);
++        } else if (e.cfg.timed and plan.kind == .none) {
++            e.observeLambda(1, o.path.len, e.clock.elapsedMs(.overhead));
+         }
+         if (e.backend.round_observer != null) e.backend.observed(&.{o.path});
+         return .{ .rows = @intCast(rows), .keep = @intCast(o.path.len), .got = o.got };
+diff --git a/zig/src/core/lanes/lone_costs.zig b/zig/src/core/lanes/lone_costs.zig
+index fd370bf..88fe81c 100644
+--- a/zig/src/core/lanes/lone_costs.zig
++++ b/zig/src/core/lanes/lone_costs.zig
+@@ -43,8 +43,9 @@ pub fn prices(e: anytype, p: anytype) !Table {
+     var out: Table = .{};
+     const overhead = e.rule.overheadMs(1, p.stream.sampling != null);
+     const samples = observed(p.stream);
++    const startup = if (!e.cfg.family_costs.empty()) e.cfg.family_costs else e.cfg.shared_costs;
+     for (1..p.count() + 2) |rows| {
+-        if (estimate(e.cfg.shared_costs, samples, rows, overhead)) |ms|
++        if (estimate(startup, samples, rows, overhead)) |ms|
+             try out.put(e.arena.allocator(), @intCast(rows), ms);
+     }
+     return out;
+diff --git a/zig/src/core/lanes/shared_round.zig b/zig/src/core/lanes/shared_round.zig
+index 4d45725..d3d5782 100644
+--- a/zig/src/core/lanes/shared_round.zig
++++ b/zig/src/core/lanes/shared_round.zig
+@@ -106,6 +106,9 @@ fn runPriced(e: *Engine, entries: []*Stream, comptime independent: bool, comptim
+             try e.rule.observeSharedPrice(@intCast(plans.len), total, ms, sampled, head_ms, plain, calibration);
+         }
+         try e.rule.observeOverhead(@intCast(plans.len), total, ms, sampled, e.rule.headMs(budgets));
++        var committed_tot: usize = 0;
++        for (paths) |pt| committed_tot += pt.len;
++        e.observeLambda(plans.len, committed_tot, ms);
+     }
+     if (e.backend.round_observer != null) e.backend.observed(paths);
+ }
+diff --git a/zig/src/core/lanes/windows.zig b/zig/src/core/lanes/windows.zig
+index c2ff650..dc98f81 100644
+--- a/zig/src/core/lanes/windows.zig
++++ b/zig/src/core/lanes/windows.zig
+@@ -295,7 +295,7 @@ pub fn allocate(e: *Engine, plans: []Plan) !void {
+     };
+     const untimed: @import("table.zig").Table = .{};
+     const explicit = e.cfg.draft_confidence != null;
+-    const live = plans.len == 1 and lone_costs.enabled(e, plans[0]);
++    const live = !e.cfg.global_lambda and plans.len == 1 and lone_costs.enabled(e, plans[0]);
+     if (live and !plans[0].stream.prices_seeded) {
+         const s = plans[0].stream;
+         s.prices_seeded = true;
+@@ -303,13 +303,20 @@ pub fn allocate(e: *Engine, plans: []Plan) !void {
+         try lone_costs.seed(e.gpa, lone_costs.slot(&e.lone_kept, s).*, s);
+     }
+     const own = if (live) try lone_costs.prices(e, plans[0]) else untimed;
+-    const costs = if (explicit) &untimed else if (live) &own else &e.cfg.shared_costs;
+-    const overhead = if (explicit or live) 0 else e.rule.overheadMs(plans.len, anySampled(plans));
+-    const paired = if (explicit or live) null else e.rule.verifyPrice(plans.len, anySampled(plans));
++    const costs = if (explicit) &untimed else if (live) &own else if (plans.len == 1 and !e.cfg.family_costs.empty()) &e.cfg.family_costs else &e.cfg.shared_costs;
++    var has_copy = false;
++    for (plans) |p| if (p.kind == .copy) {
++        has_copy = true;
++        break;
++    };
++    const lam: f64 = if (e.cfg.global_lambda and !explicit and !has_copy) e.lambdaFor(plans.len) else 0.0;
++    const lone_lam = plans.len == 1 and lam > 0.0;
++    const overhead = if (explicit or live or lone_lam) 0 else e.rule.overheadMs(plans.len, anySampled(plans));
++    const paired = if (explicit or live or lone_lam) null else e.rule.verifyPrice(plans.len, anySampled(plans));
+     const counts = if (paired) |p|
+-        try alloc.allocateDrafts(a, fixed, probs, costs, p.fixed, e.rule.row_cost.capRows(plans.len, anySampled(plans), @max(plans.len, e.cfg.batch_rows)), .{ .plain_ms = p.plain, .row_ms = p.row, .least_rows = e.rule.row_cost.leastRows(plans.len, anySampled(plans)) })
++        try alloc.allocateDrafts(a, fixed, probs, costs, p.fixed, e.rule.row_cost.capRows(plans.len, anySampled(plans), @max(plans.len, e.cfg.batch_rows)), .{ .plain_ms = p.plain, .row_ms = p.row, .least_rows = e.rule.row_cost.leastRows(plans.len, anySampled(plans)), .lambda_ms = lam })
+     else
+-        try alloc.allocateDrafts(a, fixed, probs, costs, overhead, if (explicit or live) @max(plans.len, e.cfg.batch_rows) else e.rule.row_cost.capRows(plans.len, anySampled(plans), @max(plans.len, e.cfg.batch_rows)), .{ .row_ms = if (explicit or live) 0 else e.rule.row_cost.extraMs(plans.len, anySampled(plans)), .least_rows = if (explicit or live) 0 else e.rule.row_cost.leastRows(plans.len, anySampled(plans)) });
++        try alloc.allocateDrafts(a, fixed, probs, costs, overhead, if (explicit or live or lone_lam) @max(plans.len, e.cfg.batch_rows) else e.rule.row_cost.capRows(plans.len, anySampled(plans), @max(plans.len, e.cfg.batch_rows)), .{ .row_ms = if (explicit or live or lone_lam) 0 else e.rule.row_cost.extraMs(plans.len, anySampled(plans)), .least_rows = if (explicit or live or lone_lam) 0 else e.rule.row_cost.leastRows(plans.len, anySampled(plans)), .lambda_ms = lam });
+     const trial = if (live) lone_costs.probe(e, plans[0]) else null;
+     if (trial) |count| {
+         counts[0] = count;
+diff --git a/zig/src/families/glm/cuda_copy_policy.zig b/zig/src/families/glm/cuda_copy_policy.zig
+index db59ad6..696b2cf 100644
+--- a/zig/src/families/glm/cuda_copy_policy.zig
++++ b/zig/src/families/glm/cuda_copy_policy.zig
+@@ -5,9 +5,20 @@ const engine = @import("cuda_engine.zig");
+ /// With DFlash2: a window's ms by rows on two GB10s (EXL3, TF_GLM_PROF: 86 to 107 ms at 5 to 8), shared as glm_cuda's.
+ pub const window_costs = costTable(@import("cuda_forward.zig").window_rows, 52.0, 6.8);
+ pub const shared_costs = costTable(engine.shared_rows, 76.0, 4.1);
+-/// On one GB10 (TP=1, EXL3 2.33bpw): measured ~58.9 ms at 1 row, +6.7 ms/row (verify2=65.5, verify3=72.0, verify4=78.8).
+-pub const window_costs_tp1 = costTable(@import("cuda_forward.zig").window_rows, 58.9, 6.7);
+-pub const shared_costs_tp1 = costTable(engine.shared_rows, 58.9, 5.8);
++/// On one GB10 (TP=1, EXL3 2.33bpw): measured 58.14 ms at 1 row, +6.55 ms/row (verify2=64.69, verify3=71.52, verify4=77.87).
++pub const window_costs_tp1 = costTable(@import("cuda_forward.zig").window_rows, 58.14, 6.55);
++/// Shared TP=1 verify slopes: ~6.0 ms/row for C=2 (w<=8) and ~5.3 ms/row for C=4 (w>8), matching measured GB10 verify timings.
++pub const shared_costs_tp1 = sharedTableTp1(engine.shared_rows);
++
++fn sharedTableTp1(comptime n: usize) [n]lanes.config.Cost {
++    var c: [n]lanes.config.Cost = undefined;
++    var ms: f64 = 58.14;
++    for (&c, 0..) |*x, i| {
++        if (i > 0) ms += if (i < 8) 6.0 else 5.3;
++        x.* = .{ .width = i + 1, .ms = ms };
++    }
++    return c;
++}
+ 
+ fn costTable(comptime n: usize, comptime one: f64, comptime row: f64) [n]lanes.config.Cost {
+     var c: [n]lanes.config.Cost = undefined;
+diff --git a/zig/src/families/glm/cuda_lanes.zig b/zig/src/families/glm/cuda_lanes.zig
+index e722b8a..26060a5 100644
+--- a/zig/src/families/glm/cuda_lanes.zig
++++ b/zig/src/families/glm/cuda_lanes.zig
+@@ -93,6 +93,11 @@ pub const Lanes = struct {
+         break :vt v;
+     };
+ 
++fn allocLambdaOn() bool {
++    const v = std.c.getenv("TF_GLM_ALLOC_LAMBDA") orelse return true;
++    return v[0] != '0';
++}
++
+     /// Round loop facts: copies up to max_rows, head chains to max_drafts, shared windows unless TF_GLM_SHARED=0.
+     pub fn facts(self: *const Lanes) lanes.Model {
+         const drafting = self.x.e.mtp;
+@@ -101,6 +106,8 @@ pub const Lanes = struct {
+         const sharing = drafting and !self.alone;
+         const tp1 = self.x.e.share.world == 1;
+         return .{
++            .fixed_draft_block = block,
++            .global_lambda = block and tp1 and allocLambdaOn(),
+             .allocate_shared_drafts = drafting and !block, // cut chances would price a block's stream at none
+             .exact_width = if (drafting) max_rows else 1,
+             .first_copy_rows = 4, // a first copy starts narrow; it grows as its tokens land
+@@ -587,14 +594,17 @@ pub const Lanes = struct {
+             held[i] = l;
+         }
+         try self.x.block(reqs[0..requests.len]);
+-        const cut = try dflash.confidenceFor(self.x.e.share.world);
++        const use_lambda = self.x.e.share.world == 1 and allocLambdaOn() and std.c.getenv("TF_GLM_DRAFT_CONFIDENCE") == null;
++        const cut = if (use_lambda) 0.23 else try dflash.confidenceFor(self.x.e.share.world);
+         for (requests, held[0..requests.len]) |r, l| {
+             l.held_n = @min(r.depth, max_held);
+-            var chain: f64 = 1; // glm_cuda's rule: past the first, a chain stops where its product falls under the cut
+-            for (l.chances[0..l.held_n], 0..) |*c, j| {
+-                chain *= c.*;
+-                if (j > 0 and chain < cut) c.* = 0; // held with chance 0: the window sizing leaves it out
+-                if (c.* == 0) chain = 0;
++            if (cut > 0.0) {
++                var chain: f64 = 1; // glm_cuda's rule: past the first, a chain stops where its product falls under the cut
++                for (l.chances[0..l.held_n], 0..) |*c, j| {
++                    chain *= c.*;
++                    if (j > 0 and chain < cut) c.* = 0; // held with chance 0: the window sizing leaves it out
++                    if (c.* == 0) chain = 0;
++                }
+             }
+         }
+     }
+diff --git a/zig/src/families/glm/dflash.zig b/zig/src/families/glm/dflash.zig
+index 535e1f6..8d91aaa 100644
+--- a/zig/src/families/glm/dflash.zig
++++ b/zig/src/families/glm/dflash.zig
+@@ -319,9 +319,10 @@ pub const Drafter = struct {
+         if (rank0) {
+             try e.stream.synchronize();
+             if (e.group) |g| try g.check();
+-            try cuda.memory.download(e.d, dr.gtk, std.mem.sliceAsBytes(dr.cand[0..@import("dflash_candidates.zig").Layout.init(dr.world, M, CW).read]));
+-            try cuda.memory.download(e.d, dr.g, std.mem.sliceAsBytes(dr.gh[0 .. M * RANK]));
+-            for (active, 0..) |q, i| select.select(dr, i, M, q);
++            const m_sel = if (dr.world == 1) S * (BLOCK - 1) else M;
++            try cuda.memory.download(e.d, dr.gtk, std.mem.sliceAsBytes(dr.cand[0..@import("dflash_candidates.zig").Layout.init(dr.world, m_sel, CW).read]));
++            try cuda.memory.download(e.d, dr.g, std.mem.sliceAsBytes(dr.gh[0 .. m_sel * RANK]));
++            for (active, 0..) |q, i| select.select(dr, i, m_sel, q);
+             if (dr.log > dr.calls) for (active) |q| std.log.info("dflash2 round {d}: slot {d} pos {d} kept {d} anchor {d} drafts {any}", .{ dr.calls, q.slot, q.pos, q.n, q.anchor, q.out.?[0 .. BLOCK - 1] });
+             if (dr.calls % 256 == 255) std.log.info("dflash2: {d} rounds, {d} contexts restarted", .{ dr.calls + 1, dr.lost });
+         }
+diff --git a/zig/src/families/glm/dflash_block.zig b/zig/src/families/glm/dflash_block.zig
+index 2d072fb..acaa80b 100644
+--- a/zig/src/families/glm/dflash_block.zig
++++ b/zig/src/families/glm/dflash_block.zig
+@@ -169,34 +169,46 @@ pub fn pass(dr: *Drafter, e: anytype, S: usize, rank0: bool, nch: usize) !void {
+         } else try linGs(dr, e, dr.act, l.down, dr.a, M, false, l.down == .q4);
+         try conv(dr, e, dr.a, 1, l.m_base + 2 * D * 2, dr.x, true, M, false);
+     }
+-    // every row through the drafts' 4-bit head (this rank's vocabulary), its 16 best, gathered; rank 0's projections
+-    // At S=1, row 0 is the anchor (never read by dflash_select): run head/top16/hproj on rows 1..7 only.
+-    const r_off: usize = if (S == 1 and dr.world == 1) 1 else 0;
+-    const m_out: usize = M - r_off;
+-    try glue.rmsnorm(set(e), e.stream, dr.x + r_off * D * 2, D, dr.norm, dr.hn + r_off * D * 2, D, dr.xs + r_off * (D / 64) * 4, df.EPS, m_out, D);
++    // Every row through the drafts' 4-bit head (this rank's vocabulary), its 16 best, gathered; rank 0's projections.
++    // On TP=1 (world==1), anchor rows (0, 8, 16, 24) are never read by dflash_select: compact non-anchor rows (7*S).
++    const compact = dr.world == 1;
++    const m_out: usize = if (compact) S * (df.BLOCK - 1) else M;
++    const src_x: u64 = if (!compact) dr.x else if (S == 1) dr.x + D * 2 else blk: {
++        const m2d: cuda.abi.Memcpy2D = .{
++            .src = dr.x + D * 2,
++            .src_pitch = df.BLOCK * D * 2,
++            .dst = dr.a,
++            .dst_pitch = (df.BLOCK - 1) * D * 2,
++            .width = (df.BLOCK - 1) * D * 2,
++            .height = S,
++        };
++        try e.d.check(e.d.api.cuMemcpy2DAsync_v2(&m2d, e.stream.handle), "cuMemcpy2DAsync");
++        break :blk dr.a;
++    };
++    try glue.rmsnorm(set(e), e.stream, src_x, D, dr.norm, dr.hn, D, dr.xs, df.EPS, m_out, D);
+     const head = e.w.draft.?;
+-    var r0: usize = r_off;
+-    while (r0 < M) : (r0 += 128) {
+-        const rows = @min(128, M - r0);
++    var r0: usize = 0;
++    while (r0 < m_out) : (r0 += 128) {
++        const rows = @min(128, m_out - r0);
+         try q4.matmul(&e.m.q4, e.stream, dr.hn + r0 * D * 2, D, dr.xs + r0 * (D / 64) * 4, head, dr.logits + r0 * head.n * 2, rows);
+     }
+     const chunks = (head.n + 4095) / 4096;
+-    const nw = M * df.CW;
++    const nw = m_out * df.CW;
+     {
+         var a: cuda.Args = .{};
+-        a.add(dr.logits + r_off * head.n * 2);
++        a.add(dr.logits);
+         a.add(@as(i32, @intCast(head.n)));
+         a.add(@as(i32, @intCast(e.share.vocab.lo)));
+-        a.add(dr.pv + r_off * chunks * df.TOPK * 4);
+-        a.add(dr.pi + r_off * chunks * df.TOPK * 4);
++        a.add(dr.pv);
++        a.add(dr.pi);
+         try go(dr.k.top16_part, .{ .x = @intCast(m_out), .y = @intCast(chunks) }, 256, e, &a);
+         var b: cuda.Args = .{};
+-        b.add(dr.pv + r_off * chunks * df.TOPK * 4);
+-        b.add(dr.pi + r_off * chunks * df.TOPK * 4);
++        b.add(dr.pv);
++        b.add(dr.pi);
+         b.add(@as(i32, @intCast(chunks)));
+-        b.add(dr.gtk + (e.share.rank * nw + r_off * df.CW) * 4);
++        b.add(dr.gtk + (e.share.rank * nw) * 4);
+         try go(dr.k.top16_merge, .{ .x = @intCast(m_out) }, 256, e, &b);
+     }
+     try gather(e, dr.gtk, nw * 4);
+-    if (rank0) try linB(dr, e, dr.hn + r_off * D * 2, dr.hproj, dr.g + r_off * df.RANK * 4, m_out, true);
++    if (rank0) try linB(dr, e, dr.hn, dr.hproj, dr.g, m_out, true);
+ }
+diff --git a/zig/src/families/glm/dflash_select.zig b/zig/src/families/glm/dflash_select.zig
+index b134d1d..54e61f2 100644
+--- a/zig/src/families/glm/dflash_select.zig
++++ b/zig/src/families/glm/dflash_select.zig
+@@ -52,14 +52,42 @@ fn coupleScale() f32 {
+ }
+ 
+ var couple_ptemp_bits: std.atomic.Value(u32) = .init(0xFFFF_FFFF);
+-fn couplePtemp() f32 {
+-    const raw = couple_ptemp_bits.load(.monotonic);
++var couple_ptemp_override: std.atomic.Value(u8) = .init(0); // 0=unchecked, 1=default, 2=override
++fn couplePtemp(t: usize) f32 {
++    const mode = couple_ptemp_override.load(.monotonic);
++    if (mode == 1) return if (t == 1) 1.80 else 2.20;
++    if (mode == 2) return @bitCast(couple_ptemp_bits.load(.monotonic));
++    if (std.c.getenv("TF_GLM_DFLASH2_PTEMP")) |s| {
++        const val = std.fmt.parseFloat(f32, std.mem.span(s)) catch 1.80;
++        couple_ptemp_bits.store(@bitCast(val), .monotonic);
++        couple_ptemp_override.store(2, .monotonic);
++        return val;
++    }
++    couple_ptemp_override.store(1, .monotonic);
++    return if (t == 1) 1.80 else 2.20;
++}
++
++var wb1_bits: std.atomic.Value(u32) = .init(0xFFFF_FFFF);
++fn wbScale1() f32 {
++    const raw = wb1_bits.load(.monotonic);
++    if (raw != 0xFFFF_FFFF) return @bitCast(raw);
++    const val: f32 = if (std.c.getenv("TF_GLM_DFLASH2_WB1")) |s|
++        std.fmt.parseFloat(f32, std.mem.span(s)) catch 0.0
++    else
++        0.0;
++    wb1_bits.store(@bitCast(val), .monotonic);
++    return val;
++}
++
++var wb2_bits: std.atomic.Value(u32) = .init(0xFFFF_FFFF);
++fn wbScale2() f32 {
++    const raw = wb2_bits.load(.monotonic);
+     if (raw != 0xFFFF_FFFF) return @bitCast(raw);
+-    const val: f32 = if (std.c.getenv("TF_GLM_DFLASH2_PTEMP")) |s|
+-        std.fmt.parseFloat(f32, std.mem.span(s)) catch 1.05
++    const val: f32 = if (std.c.getenv("TF_GLM_DFLASH2_WB2")) |s|
++        std.fmt.parseFloat(f32, std.mem.span(s)) catch 0.70
+     else
+-        1.05;
+-    couple_ptemp_bits.store(@bitCast(val), .monotonic);
++        0.70;
++    wb2_bits.store(@bitCast(val), .monotonic);
+     return val;
+ }
+ 
+@@ -70,7 +98,7 @@ pub fn select(dr: *const df.Drafter, i: usize, M: usize, q: df.Req) void {
+     const rl_opt: ?sampler.Rule = if (alpha > 0.0) q.rule else null;
+     var prev: usize = q.anchor;
+     for (1..df.BLOCK) |t| {
+-        const r = i * df.BLOCK + t;
++        const r = if (dr.world == 1) i * (df.BLOCK - 1) + (t - 1) else i * df.BLOCK + t;
+         var c: [TOPK]Cand = undefined;
+         var n: usize = 0;
+         for (0..dr.world) |rk| {
+@@ -98,26 +126,34 @@ pub fn select(dr: *const df.Drafter, i: usize, M: usize, q: df.Req) void {
+             return;
+         }
+         if (prev >= df.VOCAB) prev = 0; // a corrupt anchor must not index past the codebook
+-        const g = dr.gh[r * RANK ..][0..RANK];
+-        const P = dr.pred[prev * RANK ..][0..RANK];
+-        var pg: [RANK]f32 = undefined;
+-        for (&pg, P, g) |*o, p, x| o.* = bf(p) * x;
++        const wb: f32 = if (t == 1) wbScale1() else wbScale2();
+         var best: usize = 0;
+         var sc: [TOPK]f32 = undefined;
+-        for (0..n) |m| {
+-            const Sc = dr.succ[@as(usize, c[m].id) * RANK ..][0..RANK];
+-            var vsum: @Vector(8, f32) = @splat(0.0);
+-            var k: usize = 0;
+-            while (k < RANK) : (k += 8) {
+-                const a: @Vector(8, f32) = pg[k..][0..8].*;
+-                const b: @Vector(8, f32) = .{
+-                    bf(Sc[k + 0]), bf(Sc[k + 1]), bf(Sc[k + 2]), bf(Sc[k + 3]),
+-                    bf(Sc[k + 4]), bf(Sc[k + 5]), bf(Sc[k + 6]), bf(Sc[k + 7]),
+-                };
+-                vsum += a * b;
++        if (wb == 0.0) {
++            for (0..n) |m| {
++                sc[m] = c[m].v;
++                if (sc[m] > sc[best]) best = m;
++            }
++        } else {
++            const g = dr.gh[r * RANK ..][0..RANK];
++            const P = dr.pred[prev * RANK ..][0..RANK];
++            var pg: [RANK]f32 = undefined;
++            for (&pg, P, g) |*o, p, x| o.* = bf(p) * x;
++            for (0..n) |m| {
++                const Sc = dr.succ[@as(usize, c[m].id) * RANK ..][0..RANK];
++                var vsum: @Vector(8, f32) = @splat(0.0);
++                var k: usize = 0;
++                while (k < RANK) : (k += 8) {
++                    const a: @Vector(8, f32) = pg[k..][0..8].*;
++                    const b: @Vector(8, f32) = .{
++                        bf(Sc[k + 0]), bf(Sc[k + 1]), bf(Sc[k + 2]), bf(Sc[k + 3]),
++                        bf(Sc[k + 4]), bf(Sc[k + 5]), bf(Sc[k + 6]), bf(Sc[k + 7]),
++                    };
++                    vsum += a * b;
++                }
++                sc[m] = c[m].v + wb * @reduce(.Add, vsum);
++                if (sc[m] > sc[best]) best = m;
+             }
+-            sc[m] = c[m].v + @reduce(.Add, vsum);
+-            if (sc[m] > sc[best]) best = m;
+         }
+ 
+         if (rl_opt) |rl| {
+@@ -176,7 +212,7 @@ pub fn select(dr: *const df.Drafter, i: usize, M: usize, q: df.Req) void {
+                 }
+             }
+             const best_m = ord[best_j];
+-            const ptemp = couplePtemp();
++            const ptemp = couplePtemp(t);
+             const p_pick: f64 = if (ptemp > 0.0) blk: {
+                 // Calibrated conditional acceptance prob P(target agrees | shared G) over all n candidates.
+                 const denom: f64 = dr.temp * @as(f64, ptemp);
+@@ -193,8 +229,9 @@ pub fn select(dr: *const df.Drafter, i: usize, M: usize, q: df.Req) void {
+             if (q.probs) |p| p[t - 1] = p_pick;
+             prev = c[best_m].id;
+         } else {
++            const g_denom: f64 = dr.temp * (if (t == 1) @as(f64, 1.45) else @as(f64, 1.75));
+             var z: f64 = 0;
+-            for (sc[0..n]) |x| z += @exp(@as(f64, x - sc[best]) / dr.temp);
++            for (sc[0..n]) |x| z += @exp(@as(f64, x - sc[best]) / g_denom);
+             out[t - 1] = c[best].id;
+             if (q.probs) |p| p[t - 1] = 1.0 / z;
+             prev = c[best].id;

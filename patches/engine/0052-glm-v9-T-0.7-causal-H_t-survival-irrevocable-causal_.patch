@@ -1,0 +1,229 @@
+From ed228f7f3006d172429df3de24290cb5ff4a969c Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 19:40:49 +0200
+Subject: [PATCH 52/53] glm v9: T=0.7 causal H_t survival, irrevocable
+ causal_stop, and measured TP=1 costs
+
+---
+ zig/src/core/lanes/allocate.zig           |  3 ++
+ zig/src/core/lanes/engine.zig             | 10 ++++-
+ zig/src/core/lanes/shared_price.zig       |  2 +-
+ zig/src/core/lanes/windows.zig            |  8 ++--
+ zig/src/families/glm/cuda_copy_policy.zig | 19 +++++++--
+ zig/src/families/glm/dflash_select.zig    | 49 ++++++++++++++++-------
+ 6 files changed, 67 insertions(+), 24 deletions(-)
+
+diff --git a/zig/src/core/lanes/allocate.zig b/zig/src/core/lanes/allocate.zig
+index 07e5a7b..64d3997 100644
+--- a/zig/src/core/lanes/allocate.zig
++++ b/zig/src/core/lanes/allocate.zig
+@@ -28,6 +28,7 @@ pub const HeadCost = struct {
+     row_ms: f64 = 0.0, // what each row past a stream's first costs past the table on this machine (below it: less)
+     least_rows: u64 = 0, // a measuring round reaches this many rows, the likeliest nodes first, whatever they cost
+     lambda_ms: f64 = 0.0, // >0: global opportunity-cost objective (expected - lambda_ms * total_ms) instead of local ratio
++    causal_stop: bool = false, // irrevocable left-to-right stopping: breaks on first non-improving step (zero-bias H_t MC)
+ };
+ 
+ /// allocate, each stream's drafts past its first costing one more head step.
+@@ -81,6 +82,8 @@ pub fn allocateDrafts(gpa: Allocator, fixed: []const u32, probs: []const []const
+         if (now > best or (!timed and head.step_ms == 0)) {
+             best = now;
+             @memcpy(best_counts, counts);
++        } else if (head.causal_stop) {
++            break;
+         }
+     }
+     // a measuring round whose width is out of reach takes every node on offer
+diff --git a/zig/src/core/lanes/engine.zig b/zig/src/core/lanes/engine.zig
+index 14adf87..b5197d5 100644
+--- a/zig/src/core/lanes/engine.zig
++++ b/zig/src/core/lanes/engine.zig
+@@ -55,8 +55,14 @@ pub const Engine = struct {
+     unread: std.ArrayList(Unread) = .empty, // queued draws the log reads at the step's end
+     price_log: ?bool = null, // TF_SHARED_PRICE_LOG, read at the first priced shared round (lanes/price_log.zig)
+     // Online dual-EMA of committed tokens / round_ms split by [sampled][ctx_band][streams] (zero Jensen bias, low C=4 variance).
+-    lambda_tok: [2][3][8]f64 = @splat(@splat(.{ 0.0, 2.15, 4.45, 6.50, 8.70, 9.60, 10.50, 11.40 })),
+-    lambda_ms: [2][3][8]f64 = @splat(@splat(.{ 1.0, 73.5, 98.0, 118.0, 136.0, 148.0, 160.0, 172.0 })),
++    lambda_tok: [2][3][8]f64 = .{
++        @splat(.{ 0.0, 2.30, 4.55, 6.60, 8.70, 9.60, 10.50, 11.40 }),
++        @splat(.{ 0.0, 2.23, 4.55, 6.55, 8.60, 9.50, 10.40, 11.30 }),
++    },
++    lambda_ms: [2][3][8]f64 = .{
++        @splat(.{ 1.0, 77.0, 99.5, 118.0, 134.0, 146.0, 158.0, 170.0 }),
++        @splat(.{ 1.0, 74.5, 99.5, 117.5, 134.0, 146.0, 158.0, 170.0 }),
++    },
+     lambda_cnt: [2][3][8]u32 = @splat(@splat(@splat(0))),
+     pub fn ctxBand(max_pos: u64) usize {
+         if (max_pos < 4096) return 0;
+diff --git a/zig/src/core/lanes/shared_price.zig b/zig/src/core/lanes/shared_price.zig
+index a60cbc8..bcf15b8 100644
+--- a/zig/src/core/lanes/shared_price.zig
++++ b/zig/src/core/lanes/shared_price.zig
+@@ -103,7 +103,7 @@ fn blend(to: *?Point, v: Point) void {
+ 
+ /// Explicit confidence, custom family trim and forced tokens retain their own policies.
+ pub fn calibrate(e: anytype, plans: anytype) !bool {
+-    if (!e.cfg.timed or !e.cfg.plain_guard or e.cfg.draft_confidence != null or
++    if (!e.cfg.timed or !e.cfg.plain_guard or e.cfg.global_lambda or e.cfg.draft_confidence != null or
+         e.trim != null or plans.len < 2 or e.cfg.shared_costs.empty()) return false;
+     for (plans) |p| if (p.kind == .forced or p.stream.rounds == 0) return false;
+     const sampled = @import("windows.zig").anySampled(plans);
+diff --git a/zig/src/core/lanes/windows.zig b/zig/src/core/lanes/windows.zig
+index 9fe4d17..40797b5 100644
+--- a/zig/src/core/lanes/windows.zig
++++ b/zig/src/core/lanes/windows.zig
+@@ -313,13 +313,15 @@ pub fn allocate(e: *Engine, plans: []Plan) !void {
+     for (plans) |p| max_pos = @max(max_pos, p.stream.cache_len);
+     const lam: f64 = if (e.cfg.global_lambda and !explicit and !has_copy) e.lambdaFor(plans.len, anySampled(plans), max_pos) else 0.0;
+     const use_lam = lam > 0.0;
+-    const ctx_row_ms: f64 = if (use_lam and @import("engine.zig").Engine.ctxBand(max_pos) == 2) 1.8 else 0.0;
++    // Live TF_GLM_PROF=1 on GB10 proved 25.8K MLA adds ~0.5 ms total (not +1.8 ms/row); remove global penalty.
++    const ctx_row_ms: f64 = 0.0;
+     const overhead = if (explicit or live or use_lam) 0 else e.rule.overheadMs(plans.len, anySampled(plans));
+     const paired = if (explicit or live or use_lam) null else e.rule.verifyPrice(plans.len, anySampled(plans));
++    const causal_mc = use_lam and plans.len == 1 and anySampled(plans);
+     const counts = if (paired) |p|
+-        try alloc.allocateDrafts(a, fixed, probs, costs, p.fixed, e.rule.row_cost.capRows(plans.len, anySampled(plans), @max(plans.len, e.cfg.batch_rows)), .{ .plain_ms = p.plain, .row_ms = p.row, .least_rows = e.rule.row_cost.leastRows(plans.len, anySampled(plans)), .lambda_ms = lam })
++        try alloc.allocateDrafts(a, fixed, probs, costs, p.fixed, e.rule.row_cost.capRows(plans.len, anySampled(plans), @max(plans.len, e.cfg.batch_rows)), .{ .plain_ms = p.plain, .row_ms = p.row, .least_rows = e.rule.row_cost.leastRows(plans.len, anySampled(plans)), .lambda_ms = lam, .causal_stop = causal_mc })
+     else
+-        try alloc.allocateDrafts(a, fixed, probs, costs, overhead, if (explicit or live or use_lam) @max(plans.len, e.cfg.batch_rows) else e.rule.row_cost.capRows(plans.len, anySampled(plans), @max(plans.len, e.cfg.batch_rows)), .{ .row_ms = if (use_lam) ctx_row_ms else if (explicit or live) 0 else e.rule.row_cost.extraMs(plans.len, anySampled(plans)), .least_rows = if (explicit or live or use_lam) 0 else e.rule.row_cost.leastRows(plans.len, anySampled(plans)), .lambda_ms = lam });
++        try alloc.allocateDrafts(a, fixed, probs, costs, overhead, if (explicit or live or use_lam) @max(plans.len, e.cfg.batch_rows) else e.rule.row_cost.capRows(plans.len, anySampled(plans), @max(plans.len, e.cfg.batch_rows)), .{ .row_ms = if (use_lam) ctx_row_ms else if (explicit or live) 0 else e.rule.row_cost.extraMs(plans.len, anySampled(plans)), .least_rows = if (explicit or live or use_lam) 0 else e.rule.row_cost.leastRows(plans.len, anySampled(plans)), .lambda_ms = lam, .causal_stop = causal_mc });
+     const trial = if (live) lone_costs.probe(e, plans[0]) else null;
+     if (trial) |count| {
+         counts[0] = count;
+diff --git a/zig/src/families/glm/cuda_copy_policy.zig b/zig/src/families/glm/cuda_copy_policy.zig
+index 9ca8f7c..dfb351f 100644
+--- a/zig/src/families/glm/cuda_copy_policy.zig
++++ b/zig/src/families/glm/cuda_copy_policy.zig
+@@ -5,10 +5,10 @@ const engine = @import("cuda_engine.zig");
+ /// With DFlash2: a window's ms by rows on two GB10s (EXL3, TF_GLM_PROF: 86 to 107 ms at 5 to 8), shared as glm_cuda's.
+ pub const window_costs = costTable(@import("cuda_forward.zig").window_rows, 52.0, 6.8);
+ pub const shared_costs = costTable(engine.shared_rows, 76.0, 4.1);
+-/// On one GB10 (TP=1, EXL3 2.33bpw, v8): measured ~55.5 ms at 1 row, +6.20 ms/row (constant slope = causally prefix-separable).
+-pub const window_costs_tp1 = costTable(@import("cuda_forward.zig").window_rows, 55.5, 6.20);
+-/// Shared TP=1 verify table (v8 with EXL3 g_sk=1 + KDA W8/TR8): strictly convex constant slope 4.95 ms/row (zero w=8 kink).
+-pub const shared_costs_tp1 = costTable(engine.shared_rows, 55.5, 4.95);
++/// On one GB10 (TP=1, EXL3 2.33bpw, v9): measured ~55.5 ms at 1 row, +6.50 ms/row (constant slope = causally prefix-separable).
++pub const window_costs_tp1 = costTable(@import("cuda_forward.zig").window_rows, 55.5, 6.50);
++/// Shared TP=1 verify table (v9, measured direct T(S, N)): 5.45 ms/row for w=1..8 (C=2, MR=8), 4.70 ms/row for w>=9 (C=4, MR=16).
++pub const shared_costs_tp1 = piecewiseCostTable(engine.shared_rows, 55.5, 8, 5.45, 4.70);
+ 
+ fn costTable(comptime n: usize, comptime one: f64, comptime row: f64) [n]lanes.config.Cost {
+     var c: [n]lanes.config.Cost = undefined;
+@@ -16,6 +16,17 @@ fn costTable(comptime n: usize, comptime one: f64, comptime row: f64) [n]lanes.c
+     return c;
+ }
+ 
++fn piecewiseCostTable(comptime n: usize, comptime one: f64, comptime knee: usize, comptime row_lo: f64, comptime row_hi: f64) [n]lanes.config.Cost {
++    var c: [n]lanes.config.Cost = undefined;
++    const at_knee = one + row_lo * @as(f64, @floatFromInt(knee - 1));
++    for (&c, 0..) |*x, i| {
++        const w = i + 1;
++        const ms = if (w <= knee) one + row_lo * @as(f64, @floatFromInt(i)) else at_knee + row_hi * @as(f64, @floatFromInt(w - knee));
++        x.* = .{ .width = w, .ms = ms };
++    }
++    return c;
++}
++
+ /// The serving drafts switch wins; unset keeps the family's facts. `measured`: timed prices, so no seed tables.
+ pub fn apply(base: lanes.Model, enabled: bool, measured: bool) lanes.Model {
+     if (!enabled or !base.mtp) return base;
+diff --git a/zig/src/families/glm/dflash_select.zig b/zig/src/families/glm/dflash_select.zig
+index 4f6b4ae..579022d 100644
+--- a/zig/src/families/glm/dflash_select.zig
++++ b/zig/src/families/glm/dflash_select.zig
+@@ -74,16 +74,16 @@ var mc_ptemp_bits: std.atomic.Value(u32) = .init(0xFFFF_FFFF);
+ var mc_ptemp_override: std.atomic.Value(u8) = .init(0); // 0=unchecked, 1=default, 2=override
+ fn mcPTemp(t: usize) f32 {
+     const mode = mc_ptemp_override.load(.monotonic);
+-    if (mode == 1) return if (t == 1) 1.55 else 1.95;
++    if (mode == 1) return if (t == 1) 1.65 else 2.20;
+     if (mode == 2) return @bitCast(mc_ptemp_bits.load(.monotonic));
+     if (std.c.getenv("TF_GLM_MC_PTEMP")) |s| {
+-        const val = std.fmt.parseFloat(f32, std.mem.span(s)) catch 1.55;
++        const val = std.fmt.parseFloat(f32, std.mem.span(s)) catch 1.65;
+         mc_ptemp_bits.store(@bitCast(val), .monotonic);
+         mc_ptemp_override.store(2, .monotonic);
+         return val;
+     }
+     mc_ptemp_override.store(1, .monotonic);
+-    return if (t == 1) 1.55 else 1.95;
++    return if (t == 1) 1.65 else 2.20;
+ }
+ 
+ var couple_scale_bits: std.atomic.Value(u32) = .init(0xFFFF_FFFF);
+@@ -144,6 +144,8 @@ pub fn select(dr: *const df.Drafter, i: usize, M: usize, S: usize, q: df.Req) vo
+     const alpha = coupleScale();
+     const rl_opt: ?sampler.Rule = if (alpha > 0.0) q.rule else null;
+     var prev: usize = q.anchor;
++    var mc_post_surv: f64 = 1.0;
++    var mc_prev_s: f64 = 1.0;
+     for (1..df.BLOCK) |t| {
+         const r = if (dr.world == 1) i * (df.BLOCK - 1) + (t - 1) else i * df.BLOCK + t;
+         var c: [TOPK]Cand = undefined;
+@@ -176,6 +178,7 @@ pub fn select(dr: *const df.Drafter, i: usize, M: usize, S: usize, q: df.Req) vo
+         const wb: f32 = if (t == 1) wbScale1() else wbScale2();
+         var best: usize = 0;
+         var sc: [TOPK]f32 = undefined;
++        var cb_del: [TOPK]f32 = @splat(0.0);
+         if (wb == 0.0) {
+             for (0..n) |m| {
+                 sc[m] = c[m].v;
+@@ -199,7 +202,9 @@ pub fn select(dr: *const df.Drafter, i: usize, M: usize, S: usize, q: df.Req) vo
+                     };
+                     vsum += a * b;
+                 }
+-                sc[m] = c[m].v + wb * @reduce(.Add, vsum);
++                const dot = @reduce(.Add, vsum);
++                cb_del[m] = dot;
++                sc[m] = c[m].v + wb * dot;
+                 if (sc[m] > sc[best]) best = m;
+             }
+         }
+@@ -288,17 +293,33 @@ pub fn select(dr: *const df.Drafter, i: usize, M: usize, S: usize, q: df.Req) vo
+                     dist.q[j] = q_probs[j];
+                 }
+                 if (q.slot < dr.slots.items.len) dr.slots.items[q.slot].mc_dists[t - 1] = dist;
+-                // Zero-bias pre-draw survival estimate strictly from pre-codebook logits c[m].v (monotone in drafter certainty,
+-                // 100% independent of all realized draws d_1..d_7 so adaptive verify width W introduces zero marginal bias).
+-                var c_max: f32 = c[0].v;
+-                for (1..n) |m| if (c[m].v > c_max) {
+-                    c_max = c[m].v;
+-                };
+-                const cal_denom: f64 = dr.temp * @as(f64, mcPTemp(t));
+-                var z_cal: f64 = 0.0;
+-                for (0..n) |m| z_cal += @exp(@as(f64, c[m].v - c_max) / cal_denom);
++                // Causal-prefix H_t survival model (100% zero-bias under irrevocable causal_stop in allocate.zig):
++                // S_t = post_surv(H_t) * p_pre(t | H_t) uses ONLY (a_1..a_{t-1}) and pre-draw (v_t, cb_t) to decide {W >= t+1}.
++                // At d>=2, codebook-conditioned sc_surv = v + 0.50*cb + post-draw softmax(sc_surv/tau)[a_t] raises r from 0.53 -> 0.61.
++                var sv: [TOPK]f32 = undefined;
++                var sv_max: f32 = -std.math.inf(f32);
++                const wb_surv: f32 = if (t == 1) 0.0 else 0.50;
++                for (0..n) |m| {
++                    sv[m] = if (wb_surv == 0.0) c[m].v else (c[m].v + wb_surv * cb_del[m]);
++                    if (sv[m] > sv_max) sv_max = sv[m];
++                }
++                const cal_pre: f64 = dr.temp * @as(f64, mcPTemp(t));
++                var z_pre: f64 = 0.0;
++                for (0..n) |m| z_pre += @exp(@as(f64, sv[m] - sv_max) / cal_pre);
++                const p_pre: f64 = if (z_pre > 0.0) 1.0 / z_pre else 0.0;
++                const s_t: f64 = mc_post_surv * p_pre;
+                 out[t - 1] = c[best_m].id;
+-                if (q.probs) |p| p[t - 1] = if (z_cal > 0.0) 1.0 / z_cal else 0.0;
++                if (q.probs) |p| p[t - 1] = if (mc_prev_s > 1e-12) (s_t / mc_prev_s) else 0.0;
++                mc_prev_s = s_t;
++                const p_post: f64 = if (t == 1)
++                    (if (z_pre > 0.0) @exp(@as(f64, sv[best_m] - sv_max) / cal_pre) / z_pre else 0.0)
++                else blk: {
++                    const cal_post: f64 = dr.temp * 2.05;
++                    var z_post: f64 = 0.0;
++                    for (0..n) |m| z_post += @exp(@as(f64, sv[m] - sv_max) / cal_post);
++                    break :blk if (z_post > 0.0) @exp(@as(f64, sv[best_m] - sv_max) / cal_post) / z_post else 0.0;
++                };
++                mc_post_surv *= p_post;
+                 prev = c[best_m].id;
+             } else {
+                 // Coupled keyed Gumbel-Max race at exact target position (q.pos + t).
+-- 
+2.43.0
+

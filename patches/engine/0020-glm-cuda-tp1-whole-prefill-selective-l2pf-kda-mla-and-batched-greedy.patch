@@ -1,0 +1,197 @@
+diff --git a/zig/kernels/cuda/common/kda.cuh b/zig/kernels/cuda/common/kda.cuh
+index 27bd2d4..a1eef01 100644
+--- a/zig/kernels/cuda/common/kda.cuh
++++ b/zig/kernels/cuda/common/kda.cuh
+@@ -306,22 +306,24 @@ __device__ __forceinline__ void step_kernel_body(
+     __shared__ __align__(16) float qt[TR][DK];
+     __shared__ __align__(16) float gt[TR][DK];
+     __shared__ __align__(16) float vt[TR][VR];
++    __shared__ __align__(16) __nv_bfloat16 yt[TR][VR];
+     __shared__ float bt[TR];
+     float s[4][4];
+     const size_t sbase = (size_t)h * DV * DK;
+ #pragma unroll
+-    for (int j = 0; j < 4; ++j)
+-#pragma unroll
+-        for (int i = 0; i < 4; ++i) s[j][i] = state_in[sbase + (size_t)(warp * 4 + j) * DK + lane * 4 + i];
++    for (int j = 0; j < 4; ++j) {
++        const float4 sv = *reinterpret_cast<const float4*>(state_in + sbase + (size_t)(warp * 4 + j) * DK + lane * 4);
++        s[j][0] = sv.x; s[j][1] = sv.y; s[j][2] = sv.z; s[j][3] = sv.w;
++    }
+     for (int r0 = 0; r0 < rows; r0 += TR) {
+         const int n = rows - r0 < TR ? rows - r0 : TR;
+         __syncthreads();
+-        for (int x = threadIdx.x; x < n * DK; x += NT) {
+-            const int rr = x / DK, c = x % DK;
+-            const size_t base = ((size_t)(r0 + rr) * H + h) * DK + c;
+-            kt[rr][c] = k_save[base];
+-            qt[rr][c] = q_in[base];
+-            gt[rr][c] = g_save[base];
++        for (int x = threadIdx.x; x < n * (DK / 4); x += NT) {
++            const int rr = x / (DK / 4), c4 = x % (DK / 4);
++            const size_t base = ((size_t)(r0 + rr) * H + h) * DK + c4 * 4;
++            reinterpret_cast<float4*>(kt[rr])[c4] = *reinterpret_cast<const float4*>(k_save + base);
++            reinterpret_cast<float4*>(qt[rr])[c4] = *reinterpret_cast<const float4*>(q_in + base);
++            reinterpret_cast<float4*>(gt[rr])[c4] = *reinterpret_cast<const float4*>(g_save + base);
+         }
+         for (int x = threadIdx.x; x < n * VR; x += NT) {
+             const int rr = x / VR, c = x % VR;
+@@ -346,15 +348,21 @@ __device__ __forceinline__ void step_kernel_body(
+                 part[j] = o;
+             }
+             const float o = warp_sum4(part, lane);                                // read-out lane >> 3
+-            if ((lane & 7) == 0)
+-                y_out[((size_t)(r0 + rr) * H + h) * DV + warp * 4 + (lane >> 3)] = __float2bfloat16_rn(o);
++            if ((lane & 7) == 0) yt[rr][lw * 4 + (lane >> 3)] = __float2bfloat16_rn(o);
++        }
++        __syncthreads();
++        // Coalesced 8-byte (4x bf16) stores of y_out instead of scattered 2-byte stores per row
++        for (int x = threadIdx.x; x < n * (VR / 4); x += NT) {
++            const int rr = x / (VR / 4), c4 = x % (VR / 4);
++            *reinterpret_cast<uint2*>(y_out + ((size_t)(r0 + rr) * H + h) * DV + v0 + c4 * 4) =
++                reinterpret_cast<const uint2*>(yt[rr])[c4];
+         }
+     }
+     if (state_out != nullptr) {
+ #pragma unroll
+         for (int j = 0; j < 4; ++j)
+-#pragma unroll
+-            for (int i = 0; i < 4; ++i) state_out[sbase + (size_t)(warp * 4 + j) * DK + lane * 4 + i] = s[j][i];
++            *reinterpret_cast<float4*>(state_out + sbase + (size_t)(warp * 4 + j) * DK + lane * 4) =
++                make_float4(s[j][0], s[j][1], s[j][2], s[j][3]);
+     }
+ }
+ 
+diff --git a/zig/kernels/cuda/common/mla.cuh b/zig/kernels/cuda/common/mla.cuh
+index fb535d0..794e601 100644
+--- a/zig/kernels/cuda/common/mla.cuh
++++ b/zig/kernels/cuda/common/mla.cuh
+@@ -105,14 +105,22 @@ __device__ void chunks_wide(const __nv_bfloat16* qa, const __nv_bfloat16* lc, co
+         } else {
+           row_scale = ok ? scales8[src] : 1.0f;
+         }
++        const uint2 raw = ok ? *reinterpret_cast<const uint2*>(code_base + code_row * LW + u * 8) : make_uint2(0u, 0u);
++        uint4 out_vec;
++        __nv_bfloat162* out2 = reinterpret_cast<__nv_bfloat162*>(&out_vec);
++        const uint16_t pairs[4] = {
++            static_cast<uint16_t>(raw.x & 0xffffu),
++            static_cast<uint16_t>(raw.x >> 16),
++            static_cast<uint16_t>(raw.y & 0xffffu),
++            static_cast<uint16_t>(raw.y >> 16),
++        };
+ #pragma unroll
+-        for (int j = 0; j < 8; j += 2) {
+-          const uint16_t bits = ok ? (uint16_t)code_base[code_row * LW + u * 8 + j] |
+-                                        ((uint16_t)code_base[code_row * LW + u * 8 + j + 1] << 8) : 0;
+-          const float2 v = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(bits, __NV_E4M3)));
+-          dst[wide(key, u) + j] = __float2bfloat16_rn(__fmul_rn(v.x, row_scale));
+-          dst[wide(key, u) + j + 1] = __float2bfloat16_rn(__fmul_rn(v.y, row_scale));
++        for (int p = 0; p < 4; ++p) {
++          const float2 v = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(pairs[p], __NV_E4M3)));
++          out2[p] = __halves2bfloat162(__float2bfloat16_rn(__fmul_rn(v.x, row_scale)),
++                                       __float2bfloat16_rn(__fmul_rn(v.y, row_scale)));
+         }
++        *reinterpret_cast<uint4*>(dst + wide(key, u)) = out_vec;
+       } else {
+         cp16(dst + wide<KW>(key, u), keys_at + src * KW + u * 8, ok);
+       }
+diff --git a/zig/src/families/glm/cuda_engine.zig b/zig/src/families/glm/cuda_engine.zig
+index f3d2b84..e28c03b 100644
+--- a/zig/src/families/glm/cuda_engine.zig
++++ b/zig/src/families/glm/cuda_engine.zig
+@@ -535,10 +535,29 @@ pub const Engine = struct {
+         const f: fw.Forward = .{ .d = e.d, .m = &e.m, .stream = e.stream, .ranks = &one, .exchange = e.exchange(), .pieces = null, .split = e.settings.split, .ring = e.settings.ring, .kda_wide = e.settings.kda_wide, .taps = if (e.drafter) |dr| dr.taps(false) else null, .l2pf = if (e.l2pf) |*p| p else null, .kv = e.kvCtx() };
+         try f.run(@ptrCast(ids[0..rows]));
+         if (e.drafter) |dr| for (parts, segs[0..parts.len], 0..) |p, g, i| try dr.noteVerify(p.slot, g.row0, g.rows, g.st.pos, i == 0);
+-        for (parts, segs[0..parts.len]) |p, g| {
+-            try e.bind(p.slot);
+-            e.cur.rows_at = b.fnormed + g.row0 * e.c.hidden * 2;
+-            try e.draw(b.logits + g.row0 * e.share.vocab.len() * 2, g.rows, g.st.pos + 1, p.bits, p.out);
++        var all_greedy = !e.structured;
++        if (all_greedy) {
++            for (parts) |p| {
++                if (e.seqs.items[p.slot].?.sampling != null) {
++                    all_greedy = false;
++                    break;
++                }
++            }
++        }
++        if (all_greedy) {
++            var all_out: [shared_rows]u32 = undefined;
++            try @import("cuda_engine_pick.zig").greedyRows(e, b.logits, rows, all_out[0..rows]);
++            for (parts, segs[0..parts.len]) |p, g| {
++                try e.bind(p.slot);
++                e.cur.rows_at = b.fnormed + g.row0 * e.c.hidden * 2;
++                @memcpy(p.out, all_out[g.row0..][0..g.rows]);
++            }
++        } else {
++            for (parts, segs[0..parts.len]) |p, g| {
++                try e.bind(p.slot);
++                e.cur.rows_at = b.fnormed + g.row0 * e.c.hidden * 2;
++                try e.draw(b.logits + g.row0 * e.share.vocab.len() * 2, g.rows, g.st.pos + 1, p.bits, p.out);
++            }
+         }
+     }
+ 
+diff --git a/zig/src/families/glm/cuda_forward.zig b/zig/src/families/glm/cuda_forward.zig
+index 5a6f024..c21455e 100644
+--- a/zig/src/families/glm/cuda_forward.zig
++++ b/zig/src/families/glm/cuda_forward.zig
+@@ -383,7 +383,7 @@ pub const Forward = struct {
+         embed_stamp.end();
+         if (f.prof) |p| p.mark(f.stream, .embed);
+         var cut: [max_pieces][2]usize = undefined;
+-        const pieces = if (f.pieces) |p| (if (f.ranks[0].b.prefill) ranges(R, p.count, &cut) else 0) else 0;
++        const pieces = if (f.pieces) |p| (if (f.ranks[0].b.prefill and f.ranks[0].w.share.world > 1) ranges(R, p.count, &cut) else 0) else 0;
+         // overlap.Overlap.begin: pieced with two pieces or more, and split takes a chunk of one piece too
+         if (pieces > 1 or (pieces == 1 and f.splits(R))) try f.pieced(f.pieces.?, R, cut[0..pieces]) else try f.whole(R);
+         try f.finish(R);
+@@ -404,7 +404,7 @@ pub const Forward = struct {
+                 if (r.segs.len > 0) try shared.mixer(f, r, l, li, di, R, slot(r, R)) else try f.mixer(r, l, li, di, R, @min(latent.chunksFor(r.st.pos + R), r.b.nch), slot(r, R));
+             }
+             if (f.prof) |p| p.mark(f.stream, if (f.ranks[0].w.layers[j].mixer == .kda) .kda else .mla);
+-            if (pf) |p| try p.fork(f.stream, j, .f);
++            if (pf) |p| if (f.ranks[0].w.share.world > 1 or R <= 4) try p.fork(f.stream, j, .f);
+             try f.resolve(R);
+             if (f.prof) |p| p.mark(f.stream, .gather_a);
+             prof_mod.context(f.prof, j, null, .ffn);
+diff --git a/zig/src/families/glm/cuda_l2pf.zig b/zig/src/families/glm/cuda_l2pf.zig
+index 9cdfda0..126bc93 100644
+--- a/zig/src/families/glm/cuda_l2pf.zig
++++ b/zig/src/families/glm/cuda_l2pf.zig
+@@ -12,6 +12,7 @@ pub const Options = struct {
+     mb: u32 = 12, // TF_GLM_L2PF_MB: a site's budget in MiB
+     ctas: u32 = 2, // TF_GLM_L2PF_CTAS: the CTAs a site's prefetch spreads over
+     pace_gbps: u32 = 150, // TF_GLM_L2PF_PACE_GBPS: the sites beside a gather read at this rate (0: unpaced)
++    sites: u8 = 0b111, // TF_GLM_L2PF_SITES: bitmask of enabled sites (bit 0=n, bit 1=f, bit 2=o)
+ 
+     pub fn read(get: *const fn ([:0]const u8) ?[]const u8, problem: *[]const u8) !Options {
+         var o: Options = .{};
+@@ -36,6 +37,19 @@ pub const Options = struct {
+             }
+             @field(o, k[1]) = n.?;
+         };
++        if (get("TF_GLM_L2PF_SITES")) |s| {
++            var mask: u8 = 0;
++            for (s) |ch| switch (ch) {
++                'n' => mask |= 1 << 0,
++                'f' => mask |= 1 << 1,
++                'o' => mask |= 1 << 2,
++                else => {
++                    problem.* = "TF_GLM_L2PF_SITES: subset of n, f, o";
++                    return error.BadSetting;
++                },
++            };
++            o.sites = mask;
++        }
+         return o;
+     }
+ 
+@@ -216,6 +230,7 @@ pub const L2pf = struct {
+ 
+     /// Site `site` of layer `j` read into L2 on the side stream from this point of `main` on.
+     pub fn fork(p: *const L2pf, main: cuda.Stream, j: usize, site: Site) !void {
++        if ((p.o.sites & (@as(u8, 1) << @intFromEnum(site))) == 0) return;
+         if (j * 3 >= p.spans.len) return;
+         const sp = p.spans[j * 3 + @backingInt(site)];
+         if (sp.rows == 0) return;

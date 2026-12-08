@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Copy to scripts/local.sh (gitignored). Exported environment values take precedence over it.
+# Every setting and its default is in scripts/config.sh; the README's settings table explains them.
+
+# --- single DGX Spark (default here) ---------------------------------------------------------------------------------
+TP=1
+PORT=8888
+
+# --- weights ---------------------------------------------------------------------------------------------------------
+MODEL_SOURCE=download         # download (default, auto-downloads from Hugging Face when missing) | local (set MODEL_DIR)
+CYBER=0                       # 0: Mia-AiLab/GLM-5.3-Flash-EXL3-2.33bpw (default) | 1: Mia-AiLab/GLM-5.3-Flash-DERISKED-Cyber-EXL3-2.33bpw
+# MODEL_SOURCE=local
+# MODEL_DIR="$HOME/models/hf/GLM-5.3-Flash-EXL3-2.33bpw"
+DRAFTER=dflash2               # dflash2 (default) | none (no drafts)
+
+# --- serving ---------------------------------------------------------------------------------------------------------
+PARALLEL=4
+CONTEXT=auto                  # or a token count up to 1048576
+KV=fp8                        # bf16: exact caches on shared KV pages
+DENSE=q8                      # bf16: the checkpoint's dense weights as stored (~4-5 GiB more)
+# HEAD=q8                     # bf16 (default) or q8 (~0.6 GiB less)
+# GB10 budgets from host memory, so everything else the Spark runs competes with the engine.
+# MEMORY_RESERVE_GIB=6.5
+HOST_CACHE_GIB=0              # the pinned host prompt tier is the same memory as the KV pool here: keep it off
+# PROMPT_CACHE_GIB=3          # device pages for kept prompt states, set aside first (CACHE_FIRST=1, the default)
+# THINKING=1
+# VISION=0
+# SERVE_EXTRA_ARGS='--top-k 20'
+
+# --- optional two-Spark mode (TP=2) ----------------------------------------------------------------------------------
+# TP=2
+# WORKER=zurih@10.0.34.4
+# WORKER_WEIGHTS=rsync        # nfs | check
+# ROCE=on
+
+# Keep the drafter and the engine's digest cache outside the checkout:
+# DATA_DIR="$HOME/.cache/glm53-single-spark"
+# TENSORFOLD_API_KEY and HF_TOKEN may be exported; never commit them.

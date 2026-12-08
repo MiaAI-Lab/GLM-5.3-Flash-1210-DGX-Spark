@@ -1,0 +1,81 @@
+From 9de74af3bfe27ef914d5406b4ac3ed9b2b4d7211 Mon Sep 17 00:00:00 2001
+From: Single Spark Recipe <local@local>
+Date: Sun, 6 Dec 2026 18:03:44 +0200
+Subject: [PATCH] glm cuda: DFlash2 builds its 4-bit draft head from lm_head
+ without an MTP layer
+
+---
+ zig/src/families/glm/cuda_engine.zig  | 2 +-
+ zig/src/families/glm/cuda_weights.zig | 8 +++++++-
+ zig/src/families/glm/dflash_block.zig | 2 +-
+ zig/src/families/glm/dflash_load.zig  | 2 +-
+ 4 files changed, 10 insertions(+), 4 deletions(-)
+
+diff --git a/zig/src/families/glm/cuda_engine.zig b/zig/src/families/glm/cuda_engine.zig
+index b8353af..f3d2b84 100644
+--- a/zig/src/families/glm/cuda_engine.zig
++++ b/zig/src/families/glm/cuda_engine.zig
+@@ -475,7 +475,7 @@ pub const Engine = struct {
+         if (f.prof) |p| p.mark(e.stream, .draw);
+         if (last) try e.holdPrompt(e.bp.fnormed + (rows - 1) * e.c.hidden * 2);
+         stamp = prof_mod.span(f.prof, e.stream, .mtp);
+-        if (e.mtp) try prompt_solo.mtpRows(e, &f, as_i32);
++        if (e.mtp and e.w.mtp != null) try prompt_solo.mtpRows(e, &f, as_i32);
+         stamp.end();
+         if (f.prof) |p| p.mark(e.stream, .mtp);
+         stamp = prof_mod.span(f.prof, e.stream, .commit);
+diff --git a/zig/src/families/glm/cuda_weights.zig b/zig/src/families/glm/cuda_weights.zig
+index fe26790..beb5c55 100644
+--- a/zig/src/families/glm/cuda_weights.zig
++++ b/zig/src/families/glm/cuda_weights.zig
+@@ -43,6 +43,7 @@ pub const Weights = struct {
+     norm: glue.Norm = .{ .bf16 = 0 },
+     head: projection.Proj = .{ .bf16 = 0 }, // [share.vocab][dims]: bf16, or MXFP8 for the lane
+     mtp: ?Mtp = null,
++    draft: ?q4.Q4 = null, // 4-bit draft head from lm_head (shared by MTP and DFlash2, even when the checkpoint has no MTP layer)
+     buffers: std.ArrayList(cuda.DeviceBuffer) = .empty,
+     named: std.ArrayList(Named) = .empty,
+ 
+@@ -552,7 +553,12 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, stream: c
+     w.norm = try L.norm("norm.weight", .{}, "norm");
+     const vocab: formats.Part = .{ .rel = "lm_head", .rows = .{ share.vocab.lo, share.vocab.hi } };
+     w.head = try formats.cut(&L, &head_ck, &.{"lm_head"}, &.{vocab}, &.{ .bf16, .mxfp8 }, "head", .{});
+-    if (with_mtp and c.mtp > 0) w.mtp = try @import("cuda_mtp_load.zig").load(&L, &head_ck);
++    if (with_mtp and c.mtp > 0) {
++        w.mtp = try @import("cuda_mtp_load.zig").load(&L, &head_ck);
++        w.draft = w.mtp.?.draft;
++    } else if (with_mtp) {
++        w.draft = try @import("cuda_mtp_load.zig").draft(&L, &head_ck);
++    }
+     return w;
+ }
+ 
+diff --git a/zig/src/families/glm/dflash_block.zig b/zig/src/families/glm/dflash_block.zig
+index db958a3..27e143f 100644
+--- a/zig/src/families/glm/dflash_block.zig
++++ b/zig/src/families/glm/dflash_block.zig
+@@ -160,7 +160,7 @@ pub fn pass(dr: *Drafter, e: anytype, S: usize, rank0: bool) !void {
+     }
+     // every row through the drafts' 4-bit head (this rank's vocabulary), its 16 best, gathered; rank 0's projections
+     try glue.rmsnorm(set(e), e.stream, dr.x, D, dr.norm, dr.hn, D, dr.xs, df.EPS, M, D);
+-    const head = e.w.mtp.?.draft;
++    const head = e.w.draft.?;
+     var r0: usize = 0;
+     while (r0 < M) : (r0 += 16) {
+         const rows = @min(16, M - r0);
+diff --git a/zig/src/families/glm/dflash_load.zig b/zig/src/families/glm/dflash_load.zig
+index a209657..5071cac 100644
+--- a/zig/src/families/glm/dflash_load.zig
++++ b/zig/src/families/glm/dflash_load.zig
+@@ -128,7 +128,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, e: anytype, dir: []const u8, ran
+     try checkConfig(gpa, io, dir);
+     const checkpoint_digest = try core.checkpoint_identity.fullIdentity(gpa, io, dir);
+     const d = e.d;
+-    const head = (e.w.mtp orelse return error.DrafterNeedsDraftHead).draft;
++    const head = e.w.draft orelse return error.DrafterNeedsDraftHead;
+     const path = try std.fs.path.join(gpa, &.{ dir, "model.safetensors" });
+     defer gpa.free(path);
+     const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+-- 
+2.43.0
+

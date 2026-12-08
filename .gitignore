@@ -1,0 +1,9 @@
+/.state/
+/logs/
+/.env
+/scripts/local.sh
+/HANDOFF.md
+/handoff_v*.md
+**/HANDOFF*.md
+**/handoff*.md
+/docs/

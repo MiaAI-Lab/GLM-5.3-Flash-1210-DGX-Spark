@@ -1,0 +1,112 @@
+diff --git a/zig/src/core/lanes/engine.zig b/zig/src/core/lanes/engine.zig
+index 1aff44c..1f1ae68 100644
+--- a/zig/src/core/lanes/engine.zig
++++ b/zig/src/core/lanes/engine.zig
+@@ -54,17 +54,30 @@ pub const Engine = struct {
+     arena: std.heap.ArenaAllocator, // a round's temporaries
+     unread: std.ArrayList(Unread) = .empty, // queued draws the log reads at the step's end
+     price_log: ?bool = null, // TF_SHARED_PRICE_LOG, read at the first priced shared round (lanes/price_log.zig)
+-    // Online EMA of committed tokens / round_ms per active-stream count S (1..7), for global opportunity-cost allocation.
+-    lambda_ema: [8]f64 = .{ 0.0, 0.0272, 0.0420, 0.0510, 0.0590, 0.0620, 0.0640, 0.0650 },
+-    pub fn lambdaFor(e: *const Engine, streams: usize) f64 {
+-        const idx = @min(streams, e.lambda_ema.len - 1);
+-        return e.lambda_ema[idx];
++    // Online EMA of committed tokens / round_ms split by [sampled][ctx_band][streams] with fast warmup (no cross-workload poisoning).
++    lambda_ema: [2][3][8]f64 = @splat(@splat(.{ 0.0, 0.0280, 0.0430, 0.0520, 0.0595, 0.0625, 0.0645, 0.0660 })),
++    lambda_cnt: [2][3][8]u32 = @splat(@splat(@splat(0))),
++    pub fn ctxBand(max_pos: u64) usize {
++        if (max_pos < 4096) return 0;
++        if (max_pos < 16384) return 1;
++        return 2;
+     }
+-    pub fn observeLambda(e: *Engine, streams: usize, committed: usize, ms: f64) void {
++    pub fn lambdaFor(e: *const Engine, streams: usize, sampled: bool, max_pos: u64) f64 {
++        const m: usize = @intFromBool(sampled);
++        const b = ctxBand(max_pos);
++        const idx = @min(streams, 7);
++        return e.lambda_ema[m][b][idx];
++    }
++    pub fn observeLambda(e: *Engine, streams: usize, sampled: bool, max_pos: u64, committed: usize, ms: f64) void {
+         if (!e.cfg.global_lambda or streams == 0 or committed == 0 or ms < 15.0 or ms > 500.0) return;
+-        const idx = @min(streams, e.lambda_ema.len - 1);
+-        const obs = std.math.clamp(@as(f64, @floatFromInt(committed)) / ms, 0.008, 0.15);
+-        e.lambda_ema[idx] = 0.97 * e.lambda_ema[idx] + 0.03 * obs;
++        const m: usize = @intFromBool(sampled);
++        const b = ctxBand(max_pos);
++        const idx = @min(streams, 7);
++        const obs = std.math.clamp(@as(f64, @floatFromInt(committed)) / ms, 0.008, 0.18);
++        const n = e.lambda_cnt[m][b][idx];
++        const alpha: f64 = @max(0.08, 1.0 / @as(f64, @floatFromInt(n + 4)));
++        e.lambda_ema[m][b][idx] = (1.0 - alpha) * e.lambda_ema[m][b][idx] + alpha * obs;
++        if (n < 1000) e.lambda_cnt[m][b][idx] = n + 1;
+     }
+     pub fn init(gpa: Allocator, cfg: *const Config, backend: be.Backend, clock: be.Clock) Engine {
+         return .{
+@@ -270,9 +283,9 @@ pub const Engine = struct {
+             const ms = e.clock.elapsedMs(.overhead);
+             try trail.event(e, &.{ f("ev", str("overhead")), f("streams", int(1)), f("rows", int(rows)), f("ms", ev.bits(ms)) });
+             try e.rule.observeOverhead(1, rows, ms, s.sampling != null, 0.0);
+-            e.observeLambda(1, o.path.len, ms);
++            e.observeLambda(1, s.sampling != null, s.cache_len, o.path.len, ms);
+         } else if (e.cfg.timed and plan.kind == .none) {
+-            e.observeLambda(1, o.path.len, e.clock.elapsedMs(.overhead));
++            e.observeLambda(1, s.sampling != null, s.cache_len, o.path.len, e.clock.elapsedMs(.overhead));
+         }
+         if (e.backend.round_observer != null) e.backend.observed(&.{o.path});
+         return .{ .rows = @intCast(rows), .keep = @intCast(o.path.len), .got = o.got };
+diff --git a/zig/src/core/lanes/shared_round.zig b/zig/src/core/lanes/shared_round.zig
+index d3d5782..dcdd154 100644
+--- a/zig/src/core/lanes/shared_round.zig
++++ b/zig/src/core/lanes/shared_round.zig
+@@ -108,7 +108,9 @@ fn runPriced(e: *Engine, entries: []*Stream, comptime independent: bool, comptim
+         try e.rule.observeOverhead(@intCast(plans.len), total, ms, sampled, e.rule.headMs(budgets));
+         var committed_tot: usize = 0;
+         for (paths) |pt| committed_tot += pt.len;
+-        e.observeLambda(plans.len, committed_tot, ms);
++        var max_pos: u64 = 0;
++        for (plans) |pl| max_pos = @max(max_pos, pl.stream.cache_len);
++        e.observeLambda(plans.len, sampled, max_pos, committed_tot, ms);
+     }
+     if (e.backend.round_observer != null) e.backend.observed(paths);
+ }
+diff --git a/zig/src/core/lanes/windows.zig b/zig/src/core/lanes/windows.zig
+index dc98f81..a4b6917 100644
+--- a/zig/src/core/lanes/windows.zig
++++ b/zig/src/core/lanes/windows.zig
+@@ -309,7 +309,9 @@ pub fn allocate(e: *Engine, plans: []Plan) !void {
+         has_copy = true;
+         break;
+     };
+-    const lam: f64 = if (e.cfg.global_lambda and !explicit and !has_copy) e.lambdaFor(plans.len) else 0.0;
++    var max_pos: u64 = 0;
++    for (plans) |p| max_pos = @max(max_pos, p.stream.cache_len);
++    const lam: f64 = if (e.cfg.global_lambda and !explicit and !has_copy) e.lambdaFor(plans.len, anySampled(plans), max_pos) else 0.0;
+     const lone_lam = plans.len == 1 and lam > 0.0;
+     const overhead = if (explicit or live or lone_lam) 0 else e.rule.overheadMs(plans.len, anySampled(plans));
+     const paired = if (explicit or live or lone_lam) null else e.rule.verifyPrice(plans.len, anySampled(plans));
+diff --git a/zig/src/families/glm/cuda_copy_policy.zig b/zig/src/families/glm/cuda_copy_policy.zig
+index 696b2cf..50189e4 100644
+--- a/zig/src/families/glm/cuda_copy_policy.zig
++++ b/zig/src/families/glm/cuda_copy_policy.zig
+@@ -5,16 +5,16 @@ const engine = @import("cuda_engine.zig");
+ /// With DFlash2: a window's ms by rows on two GB10s (EXL3, TF_GLM_PROF: 86 to 107 ms at 5 to 8), shared as glm_cuda's.
+ pub const window_costs = costTable(@import("cuda_forward.zig").window_rows, 52.0, 6.8);
+ pub const shared_costs = costTable(engine.shared_rows, 76.0, 4.1);
+-/// On one GB10 (TP=1, EXL3 2.33bpw): measured 58.14 ms at 1 row, +6.55 ms/row (verify2=64.69, verify3=71.52, verify4=77.87).
+-pub const window_costs_tp1 = costTable(@import("cuda_forward.zig").window_rows, 58.14, 6.55);
+-/// Shared TP=1 verify slopes: ~6.0 ms/row for C=2 (w<=8) and ~5.3 ms/row for C=4 (w>8), matching measured GB10 verify timings.
++/// On one GB10 (TP=1, EXL3 2.33bpw, v7): measured ~56.9 ms at 1 row, +6.45 ms/row.
++pub const window_costs_tp1 = costTable(@import("cuda_forward.zig").window_rows, 56.9, 6.45);
++/// Shared TP=1 verify slopes (v7 with L2PF_RMAX=16 & contiguous glm_mm8): ~5.75 ms/row (w<=8) and ~5.05 ms/row (w>8).
+ pub const shared_costs_tp1 = sharedTableTp1(engine.shared_rows);
+ 
+ fn sharedTableTp1(comptime n: usize) [n]lanes.config.Cost {
+     var c: [n]lanes.config.Cost = undefined;
+-    var ms: f64 = 58.14;
++    var ms: f64 = 56.5;
+     for (&c, 0..) |*x, i| {
+-        if (i > 0) ms += if (i < 8) 6.0 else 5.3;
++        if (i > 0) ms += if (i < 8) 5.75 else 5.05;
+         x.* = .{ .width = i + 1, .ms = ms };
+     }
+     return c;

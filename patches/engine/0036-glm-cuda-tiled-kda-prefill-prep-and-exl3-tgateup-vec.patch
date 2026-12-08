@@ -1,0 +1,221 @@
+From 53ea836066debdc68ee43e3561a26e0affbf5960 Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 04:36:20 +0200
+Subject: [PATCH 36/37] glm-cuda: tiled KDA prefill prep (BT=64) and vectorized
+ EXL3 tgateup store
+
+---
+ zig/kernels/cuda/common/kda.cuh  | 89 ++++++++++++++++++++++++++++++++
+ zig/kernels/cuda/exl3_prompt.cuh |  7 ++-
+ zig/kernels/cuda/glm_kda.cu      | 11 ++++
+ zig/src/cuda/kda.zig             | 39 ++++++++++----
+ 4 files changed, 133 insertions(+), 13 deletions(-)
+
+diff --git a/zig/kernels/cuda/common/kda.cuh b/zig/kernels/cuda/common/kda.cuh
+index 2b4c006..6ec69ae 100644
+--- a/zig/kernels/cuda/common/kda.cuh
++++ b/zig/kernels/cuda/common/kda.cuh
+@@ -256,6 +256,95 @@ __device__ __forceinline__ void prep_kernel_body(
+     }
+ }
+ 
++// Prefill tiled prep (BT=64 rows/block, 128 threads = 1 channel/thread): loads cw/dt_bias once per 64 rows,
++// keeps 4-tap conv sliding window in registers (4x fewer P reads), coalesced float4 q/k stores. Bit-identical!
++template <int BT = 64>
++__device__ __forceinline__ void prep_tile_kernel_body(
++        int H, int rows, const __nv_bfloat16* __restrict__ P, int p_stride, int b_off,
++        const __nv_bfloat16* __restrict__ A, int a_stride, const __nv_bfloat16* __restrict__ cs,
++        const float* __restrict__ cw, const float* __restrict__ a_log, const float* __restrict__ dt_bias,
++        float lower, float* __restrict__ q_out, float* __restrict__ k_save, __nv_bfloat16* __restrict__ v_save,
++        float* __restrict__ g_save, float* __restrict__ b_save) {
++    const int C = 3 * H * DK;
++    const int r0 = blockIdx.x * BT;
++    const int r1 = r0 + BT < rows ? r0 + BT : rows;
++    const int h = blockIdx.y;
++    const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
++    __shared__ __align__(16) float qs[DK], ks[DK];
++    const int cq = h * DK + t;
++    const int ck = H * DK + cq;
++    const int cv = 2 * H * DK + cq;
++    const float4 wq4 = *reinterpret_cast<const float4*>(cw + (size_t)cq * TAPS);
++    const float4 wk4 = *reinterpret_cast<const float4*>(cw + (size_t)ck * TAPS);
++    const float4 wv4 = *reinterpret_cast<const float4*>(cw + (size_t)cv * TAPS);
++    const float decay_rate = expf(a_log[h]);
++    const float dtb = dt_bias[h * DK + t];
++    float pq[3], pk[3], pv[3];
++#pragma unroll
++    for (int tap = 0; tap < 3; ++tap) {
++        const int at = r0 + tap;
++        if (at < 3) {
++            pq[tap] = __bfloat162float(cs[(size_t)at * C + cq]);
++            pk[tap] = __bfloat162float(cs[(size_t)at * C + ck]);
++            pv[tap] = __bfloat162float(cs[(size_t)at * C + cv]);
++        } else {
++            const size_t pr = (size_t)(at - 3) * p_stride;
++            pq[tap] = __bfloat162float(P[pr + cq]);
++            pk[tap] = __bfloat162float(P[pr + ck]);
++            pv[tap] = __bfloat162float(P[pr + cv]);
++        }
++    }
++    for (int r = r0; r < r1; ++r) {
++        const size_t pr = (size_t)r * p_stride;
++        const size_t base = ((size_t)r * H + h) * DK;
++        const float nq = __bfloat162float(P[pr + cq]);
++        const float nk = __bfloat162float(P[pr + ck]);
++        const float nv = __bfloat162float(P[pr + cv]);
++        float acc_q = 0.0f;
++        acc_q = acc_q + wq4.x * pq[0];
++        acc_q = acc_q + wq4.y * pq[1];
++        acc_q = acc_q + wq4.z * pq[2];
++        acc_q = acc_q + wq4.w * nq;
++        float acc_k = 0.0f;
++        acc_k = acc_k + wk4.x * pk[0];
++        acc_k = acc_k + wk4.y * pk[1];
++        acc_k = acc_k + wk4.z * pk[2];
++        acc_k = acc_k + wk4.w * nk;
++        float acc_v = 0.0f;
++        acc_v = acc_v + wv4.x * pv[0];
++        acc_v = acc_v + wv4.y * pv[1];
++        acc_v = acc_v + wv4.z * pv[2];
++        acc_v = acc_v + wv4.w * nv;
++        pq[0] = pq[1]; pq[1] = pq[2]; pq[2] = nq;
++        pk[0] = pk[1]; pk[1] = pk[2]; pk[2] = nk;
++        pv[0] = pv[1]; pv[1] = pv[2]; pv[2] = nv;
++        qs[t] = bf(acc_q / (1.0f + expf(-acc_q)));
++        ks[t] = bf(acc_k / (1.0f + expf(-acc_k)));
++        v_save[base + t] = __float2bfloat16_rn(bf(acc_v / (1.0f + expf(-acc_v))));
++        const float a = __bfloat162float(A[(size_t)r * a_stride + h * DK + t]) + dtb;
++        g_save[base + t] = expf(lower * sigmoidf_(decay_rate * a));
++        if (t == 0) b_save[r * H + h] = bf(sigmoidf_(__bfloat162float(P[pr + b_off + h])));
++        __syncthreads();
++        if (warp < 2) {
++            const float* x = warp == 0 ? qs : ks;
++            const float4 v4 = *reinterpret_cast<const float4*>(x + lane * 4);
++            float ss = ((v4.x * v4.x + v4.y * v4.y) + v4.z * v4.z) + v4.w * v4.w;
++            ss = warp_sum(ss);
++            const float inv = 1.0f / sqrtf(ss + 1e-6f);
++            float4 out4;
++            if (warp == 0) {
++                const float sc = 1.0f / sqrtf((float)DK);
++                out4 = make_float4((v4.x * inv) * sc, (v4.y * inv) * sc, (v4.z * inv) * sc, (v4.w * inv) * sc);
++                *reinterpret_cast<float4*>(q_out + base + lane * 4) = out4;
++            } else {
++                out4 = make_float4(v4.x * inv, v4.y * inv, v4.z * inv, v4.w * inv);
++                *reinterpret_cast<float4*>(k_save + base + lane * 4) = out4;
++            }
++        }
++        __syncthreads();
++    }
++}
++
+ // warp_sum of x[0..3] at once: lane l gets x[l >> 3]'s sum, warp_sum's lane pairs and bits, 6 shuffles not 20.
+ __device__ __forceinline__ float warp_sum4(const float (&x)[4], int lane) {
+     const bool hi = lane & 16, mid = lane & 8;
+diff --git a/zig/kernels/cuda/exl3_prompt.cuh b/zig/kernels/cuda/exl3_prompt.cuh
+index d6e78bd..13a969b 100644
+--- a/zig/kernels/cuda/exl3_prompt.cuh
++++ b/zig/kernels/cuda/exl3_prompt.cuh
+@@ -242,8 +242,11 @@ __device__ __forceinline__ void tgateup(const half* __restrict__ Xg, const half*
+             }
+             fwht128(v, lane);
+             half* o = xd + (size_t)p * N + n;
+-#pragma unroll
+-            for (int j = 0; j < 4; ++j) o[j] = __float2half_rn(v[j] * HAD_SCALE);
++            uint2 packed;
++            __half2* h2 = reinterpret_cast<__half2*>(&packed);
++            h2[0] = __floats2half2_rn(v[0] * HAD_SCALE, v[1] * HAD_SCALE);
++            h2[1] = __floats2half2_rn(v[2] * HAD_SCALE, v[3] * HAD_SCALE);
++            *reinterpret_cast<uint2*>(o) = packed;
+         }
+     }
+ }
+diff --git a/zig/kernels/cuda/glm_kda.cu b/zig/kernels/cuda/glm_kda.cu
+index 85ba59c..41a4294 100644
+--- a/zig/kernels/cuda/glm_kda.cu
++++ b/zig/kernels/cuda/glm_kda.cu
+@@ -43,6 +43,17 @@ extern "C" __global__ void __launch_bounds__(512) tf_glm_kda_prep(
+         H, P, p_stride, b_off, A, a_stride, cs, cw, a_log, dt_bias, lower, q_out, k_save, v_save, g_save, b_save);
+ }
+ 
++extern "C" __global__ void __launch_bounds__(128) tf_glm_kda_prep_tile(
++        int H, int rows, const __nv_bfloat16* __restrict__ P, int p_stride, int b_off, const __nv_bfloat16* __restrict__ A,
++        int a_stride, const __nv_bfloat16* __restrict__ cs, const float* __restrict__ cw,
++        const float* __restrict__ a_log, const float* __restrict__ dt_bias, float lower, float* __restrict__ q_out,
++        float* __restrict__ k_save, __nv_bfloat16* __restrict__ v_save, float* __restrict__ g_save,
++        float* __restrict__ b_save) {
++    glm_pdl::enter();
++    prep_tile_kernel_body<64>(
++        H, rows, P, p_stride, b_off, A, a_stride, cs, cw, a_log, dt_bias, lower, q_out, k_save, v_save, g_save, b_save);
++}
++
+ extern "C" __global__ void __launch_bounds__(256) tf_glm_kda_step(
+         int H, const float* __restrict__ state_in, const float* __restrict__ q_in, const float* __restrict__ k_save,
+         const __nv_bfloat16* __restrict__ v_save, const float* __restrict__ g_save, const float* __restrict__ b_save,
+diff --git a/zig/src/cuda/kda.zig b/zig/src/cuda/kda.zig
+index 5490652..62bbeaf 100644
+--- a/zig/src/cuda/kda.zig
++++ b/zig/src/cuda/kda.zig
+@@ -22,6 +22,7 @@ pub const Kernels = struct {
+     replay: cuda.Function,
+     replay_layers: cuda.Function,
+     prep: cuda.Function,
++    prep_tile: ?cuda.Function = null,
+     step: cuda.Function,
+     step_wide: ?cuda.Function = null,
+     step_lazy: ?cuda.Function = null,
+@@ -33,6 +34,7 @@ pub const Kernels = struct {
+         var k: Kernels = undefined;
+         inline for (.{ "chain", "replay", "replay_layers", "prep", "step", "out" }) |name| @field(k, name) = try m.function("tf_glm_kda_" ++ name);
+         k.step_wide = loadOptional(m, "tf_glm_kda_step_wide");
++        k.prep_tile = loadOptional(m, "tf_glm_kda_prep_tile");
+         k.step_lazy = loadOptional(m, "tf_glm_kda_step_lazy");
+         k.out_save = loadOptional(m, "tf_glm_kda_out_save");
+         k.pdl = false;
+@@ -146,18 +148,33 @@ pub fn chain(ks: *const Kernels, stream: cuda.Stream, c: Chain, rows: usize, s:
+     const h: c_int = @intCast(c.heads);
+     if (wide) |w| {
+         const pdl = ks.pdl and rows < wide_rows; // a prompt chunk's chain launches plain: dependent, its first token comes later
+-        var a: cuda.Args = .{};
+-        a.add(h);
+-        a.add(c.p);
+-        a.add(@as(c_int, @intCast(c.p_stride)));
+-        a.add(@as(c_int, @intCast(c.b_off)));
+-        a.add(c.a);
+-        a.add(@as(c_int, @intCast(c.a_stride)));
+-        for ([_]u64{ c.conv_state, c.conv_w, c.a_log, c.dt_bias }) |v| a.add(v);
+-        a.add(c.lower);
+-        for ([_]u64{ w.q, s.k, s.v, s.g, s.b }) |v| a.add(v);
+         const grid: cuda.launch.Dim3 = .{ .x = @intCast(rows), .y = @intCast(c.heads) };
+-        try cuda.launch.launch(ks.prep, .{ .grid = grid, .block = .{ .x = 512 }, .pdl = pdl }, stream, &a);
++        if (rows >= wide_rows and ks.prep_tile != null) {
++            var a: cuda.Args = .{};
++            a.add(h);
++            a.add(@as(c_int, @intCast(rows)));
++            a.add(c.p);
++            a.add(@as(c_int, @intCast(c.p_stride)));
++            a.add(@as(c_int, @intCast(c.b_off)));
++            a.add(c.a);
++            a.add(@as(c_int, @intCast(c.a_stride)));
++            for ([_]u64{ c.conv_state, c.conv_w, c.a_log, c.dt_bias }) |v| a.add(v);
++            a.add(c.lower);
++            for ([_]u64{ w.q, s.k, s.v, s.g, s.b }) |v| a.add(v);
++            try cuda.launch.launch(ks.prep_tile.?, .{ .grid = .{ .x = @intCast((rows + 63) / 64), .y = @intCast(c.heads) }, .block = .{ .x = 128 }, .pdl = pdl }, stream, &a);
++        } else {
++            var a: cuda.Args = .{};
++            a.add(h);
++            a.add(c.p);
++            a.add(@as(c_int, @intCast(c.p_stride)));
++            a.add(@as(c_int, @intCast(c.b_off)));
++            a.add(c.a);
++            a.add(@as(c_int, @intCast(c.a_stride)));
++            for ([_]u64{ c.conv_state, c.conv_w, c.a_log, c.dt_bias }) |v| a.add(v);
++            a.add(c.lower);
++            for ([_]u64{ w.q, s.k, s.v, s.g, s.b }) |v| a.add(v);
++            try cuda.launch.launch(ks.prep, .{ .grid = grid, .block = .{ .x = 512 }, .pdl = pdl }, stream, &a);
++        }
+         var b: cuda.Args = .{};
+         b.add(h);
+         for ([_]u64{ c.state_in, w.q, s.k, s.v, s.g, s.b }) |v| b.add(v);
+-- 
+2.43.0
+

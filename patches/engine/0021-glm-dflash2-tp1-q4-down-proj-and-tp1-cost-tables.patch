@@ -1,0 +1,124 @@
+diff --git a/zig/src/families/glm/cuda_copy_policy.zig b/zig/src/families/glm/cuda_copy_policy.zig
+index 0185014..cd7adf2 100644
+--- a/zig/src/families/glm/cuda_copy_policy.zig
++++ b/zig/src/families/glm/cuda_copy_policy.zig
+@@ -5,6 +5,9 @@ const engine = @import("cuda_engine.zig");
+ /// With DFlash2: a window's ms by rows on two GB10s (EXL3, TF_GLM_PROF: 86 to 107 ms at 5 to 8), shared as glm_cuda's.
+ pub const window_costs = costTable(@import("cuda_forward.zig").window_rows, 52.0, 6.8);
+ pub const shared_costs = costTable(engine.shared_rows, 76.0, 4.1);
++/// On one GB10 (TP=1, EXL3 2.33bpw): measured ~62 ms at 1 row, +7.2 ms/row (routed experts bandwidth-bound).
++pub const window_costs_tp1 = costTable(@import("cuda_forward.zig").window_rows, 62.0, 7.2);
++pub const shared_costs_tp1 = costTable(engine.shared_rows, 62.0, 6.0);
+ 
+ fn costTable(comptime n: usize, comptime one: f64, comptime row: f64) [n]lanes.config.Cost {
+     var c: [n]lanes.config.Cost = undefined;
+@@ -21,8 +24,8 @@ pub fn apply(base: lanes.Model, enabled: bool, measured: bool) lanes.Model {
+     m.copy_match = 4;
+     m.own_copy_rates = true;
+     m.plain_guard = true;
+-    if (!measured) m.window_costs = &window_costs;
+-    if (!measured) m.shared_costs = &shared_costs;
++    if (!measured and m.window_costs.len == 0) m.window_costs = &window_costs;
++    if (!measured and m.shared_costs.len == 0) m.shared_costs = &shared_costs;
+     m.window_costs_lone = false; // every copy pays for its rows, in shared rounds too
+     m.shared_drafts = 0;
+     // Keep head confidence in the backend's probabilities so every copy still pays its target-window cost.
+diff --git a/zig/src/families/glm/cuda_lanes.zig b/zig/src/families/glm/cuda_lanes.zig
+index a8cf272..95d6b5e 100644
+--- a/zig/src/families/glm/cuda_lanes.zig
++++ b/zig/src/families/glm/cuda_lanes.zig
+@@ -99,6 +99,7 @@ pub const Lanes = struct {
+         const block = self.x.e.drafter != null;
+         const costs = if (block) null else if (self.costs) |*c| c else null;
+         const sharing = drafting and !self.alone;
++        const tp1 = self.x.e.share.world == 1;
+         return .{
+             .allocate_shared_drafts = drafting and !block, // cut chances would price a block's stream at none
+             .exact_width = if (drafting) max_rows else 1,
+@@ -112,8 +113,8 @@ pub const Lanes = struct {
+             .shared_step_ms = if (costs == null) null else 0,
+             .draft_probabilities = block or self.mtp_confidence != null, // chances size each window (DFlash2's by the costs)
+             .draft_confidence = if (block) null else self.mtp_confidence,
+-            .window_costs = if (costs) |c| &c.window else if (block) &copy_policy.window_costs else &.{},
+-            .shared_costs = if (block) &copy_policy.shared_costs else &.{}, // DFlash2's shared rounds keep main's prices
++            .window_costs = if (costs) |c| &c.window else if (block) (if (tp1) &copy_policy.window_costs_tp1 else &copy_policy.window_costs) else &.{},
++            .shared_costs = if (block) (if (tp1) &copy_policy.shared_costs_tp1 else &copy_policy.shared_costs) else &.{}, // DFlash2's shared rounds keep main's prices
+             .window_costs_lone = costs != null, // timed windows are one stream's: shared rounds keep the rule they had
+             .shared_drafts = if (block) 0 else shared_head_drafts,
+             .floor_rates = !block, // a chain's step costs a forward: --mtp-confidence cuts the rates' depth, not max_drafts
+diff --git a/zig/src/families/glm/dflash.zig b/zig/src/families/glm/dflash.zig
+index aa039ff..174f4aa 100644
+--- a/zig/src/families/glm/dflash.zig
++++ b/zig/src/families/glm/dflash.zig
+@@ -82,8 +82,8 @@ pub const Kernels = struct {
+ /// A drafter linear: 4 bits (--drafter-bits 4, the default; they only propose) or bf16 tiled for glm_mm.
+ pub const Lin = union(enum) { q4: q4.Q4, bf16: mm.Tiled };
+ 
+-/// down and the selector's projection stay bf16 (their fp32 outputs are gathered or read on the host).
+-pub const LayerW = struct { in_norm: u64, post_norm: u64, qn: u64, kn: u64, a_base: u64, m_base: u64, qkv: Lin, kv: Lin, o: Lin, gu: Lin, down: mm.Tiled, a_proj: Lin, m_proj: Lin };
++/// The selector's projection (and split down) stay bf16; unsplit down (TP=1) uses the drafter's linear precision.
++pub const LayerW = struct { in_norm: u64, post_norm: u64, qn: u64, kn: u64, a_base: u64, m_base: u64, qkv: Lin, kv: Lin, o: Lin, gu: Lin, down: Lin, a_proj: Lin, m_proj: Lin };
+ 
+ /// A stream's drafter state by slot: its ring, where its context starts, and its last verify's tap rows.
+ pub const Slot = struct {
+diff --git a/zig/src/families/glm/dflash_block.zig b/zig/src/families/glm/dflash_block.zig
+index 27e143f..4bd6801 100644
+--- a/zig/src/families/glm/dflash_block.zig
++++ b/zig/src/families/glm/dflash_block.zig
+@@ -147,7 +147,7 @@ pub fn pass(dr: *Drafter, e: anytype, S: usize, rank0: bool) !void {
+         }
+         if (dr.split) { // each rank's share of down's K as fp32 partials, gathered and summed in rank order
+             const bytes = M * D * 4;
+-            try linB(dr, e, dr.act, l.down, dr.sums + e.share.rank * bytes, M, true);
++            try lin(dr, e, dr.act, l.down, dr.sums + e.share.rank * bytes, M, true);
+             try gather(e, dr.sums, bytes);
+             var a: cuda.Args = .{};
+             a.add(dr.sums);
+@@ -155,7 +155,7 @@ pub fn pass(dr: *Drafter, e: anytype, S: usize, rank0: bool) !void {
+             a.add(@as(i32, @intCast(M)));
+             a.add(@as(i32, @intCast(dr.world)));
+             try go(dr.k.sumn, .{ .x = @intCast(M), .y = D / 1024 }, 256, e, &a);
+-        } else try linB(dr, e, dr.act, l.down, dr.a, M, false);
++        } else try lin(dr, e, dr.act, l.down, dr.a, M, false);
+         try conv(dr, e, dr.a, 1, l.m_base + 2 * D * 2, dr.x, true, M);
+     }
+     // every row through the drafts' 4-bit head (this rank's vocabulary), its 16 best, gathered; rank 0's projections
+diff --git a/zig/src/families/glm/dflash_load.zig b/zig/src/families/glm/dflash_load.zig
+index 5071cac..03186d6 100644
+--- a/zig/src/families/glm/dflash_load.zig
++++ b/zig/src/families/glm/dflash_load.zig
+@@ -151,7 +151,8 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, e: anytype, dir: []const u8, ran
+     const small: u64 = 6 * 4096 * 2 + 2 * 128 * 2 + 2 * 2 * 2 * D * 2 + 16 * 256;
+     const per: u64 = if (bits == 4) 1 else 4; // quarter-bytes a weight: 4 bits (plus scales and biases below) or bf16
+     const lin_elems: u64 = df.QKV * D + 2 * KVW * D + D * D + 2 * ff * D + 2 * KVW * D + 5 * D * D / df.LAYERS;
+-    const total: u64 = df.LAYERS * (lin_elems * per / 2 + lin_elems / 16 + D * ff * 2 + small + 32 * 256) + df.RANK * D * 2 + 2 * D * 2 + 64 * 256;
++    const down_bytes: u64 = if (split) D * ff * 2 else D * ff * per / 2 + D * ff / 16;
++    const total: u64 = df.LAYERS * (lin_elems * per / 2 + lin_elems / 16 + down_bytes + small + 32 * 256) + df.RANK * D * 2 + 2 * D * 2 + 64 * 256;
+     var wbuf = try cuda.DeviceBuffer.alloc(d, total);
+     errdefer wbuf.free();
+     var tmp = try cuda.DeviceBuffer.alloc(d, 2 * FF * D * 2); // the largest linear as stored
+@@ -188,10 +189,10 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, e: anytype, dir: []const u8, ran
+         const down = try layerName(&nb[3], i, "mlp.down_proj.weight");
+         if (split) { // this rank's share of the MLP width: gate and up rows, down columns, at rank * ff
+             lw.gu = try l.linear(&.{ gate, up }, &.{ FF, FF }, D, .{ rank * ff, ff, 0, D });
+-            lw.down = try l.linearB(&.{down}, &.{D}, FF, .{ 0, 0, rank * ff, ff });
++            lw.down = .{ .bf16 = try l.linearB(&.{down}, &.{D}, FF, .{ 0, 0, rank * ff, ff }) };
+         } else {
+             lw.gu = try l.linear(&.{ gate, up }, &.{ FF, FF }, D, null);
+-            lw.down = try l.linearB(&.{down}, &.{D}, FF, null);
++            lw.down = try l.linear(&.{down}, &.{D}, FF, null);
+         }
+         lw.a_proj = try l.linear(&.{try layerName(&nb[1], i, "attention_conv.kernel_projection.weight")}, &.{KVW}, D, null);
+         lw.m_proj = try l.linear(&.{try layerName(&nb[1], i, "mlp_conv.kernel_projection.weight")}, &.{KVW}, D, null);
+@@ -235,10 +236,9 @@ fn carve(dr: *Drafter, d: *const cuda.Driver, head_n: usize) !void {
+     const chunks: u64 = (head_n + 4095) / 4096;
+     var part: u64 = 16;
+     for (dr.layers) |l| {
+-        for ([_]df.Lin{ l.qkv, l.kv, l.o, l.gu, l.a_proj, l.m_proj }) |w| if (w == .bf16) {
++        for ([_]df.Lin{ l.qkv, l.kv, l.o, l.gu, l.down, l.a_proj, l.m_proj }) |w| if (w == .bf16) {
+             part = @max(part, mm.partBytes(64, w.bf16));
+         };
+-        part = @max(part, mm.partBytes(64, l.down));
+     }
+     if (dr.fc == .bf16) part = @max(part, mm.partBytes(64, dr.fc.bf16));
+     part = @max(part, mm.partBytes(64, dr.hproj));
