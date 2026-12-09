@@ -8,7 +8,7 @@ PORT=8888
 
 # --- weights ---------------------------------------------------------------------------------------------------------
 MODEL_SOURCE=download         # download (default, auto-downloads from Hugging Face when missing) | local (set MODEL_DIR)
-CYBER=0                       # 0: Mia-AiLab/GLM-5.3-Flash-EXL3-2.33bpw (default) | 1: Mia-AiLab/GLM-5.3-Flash-DERISKED-Cyber-EXL3-2.33bpw
+# MODEL_ID=Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw (default)
 # MODEL_SOURCE=local
 # MODEL_DIR="$HOME/models/hf/GLM-5.3-Flash-EXL3-2.33bpw"
 DRAFTER=dflash2               # dflash2 (default) | none (no drafts)
