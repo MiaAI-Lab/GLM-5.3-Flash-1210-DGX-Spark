@@ -396,7 +396,7 @@ drafter_ready() { [[ -f "$DFLASH2_DIR/config.json" ]] && compgen -G "$DFLASH2_DI
 # num_nextn_predict_layers > 0 but the safetensors shards omit that MTP layer.
 inspect_model() {
   NEEDS_OVERLAY=0; NEEDS_MTP_ZERO=0; MODEL_DESC="$MODEL_DIR"
-  if [[ ! -f "$MODEL_DIR/config.json" ]]; then
+  if [[ ! -f "$MODEL_DIR/config.json" ]] || { [[ "$MODEL_SOURCE" == download ]] && ! weights_ready "$MODEL_DIR" "$MODEL_REVISION"; }; then
     [[ "$MODEL_SOURCE" == download ]] && { MODEL_DESC="$MODEL_ID@${MODEL_REVISION:0:12} (to download)"; return 0; }
     local why="MODEL_DIR has no config.json: $MODEL_DIR. Set MODEL_DIR to a GLM-5.3-Flash EXL3 checkpoint, or MODEL_SOURCE=download."
     [[ "$DRY_RUN" == 1 ]] || fail E_MODEL "$why"
