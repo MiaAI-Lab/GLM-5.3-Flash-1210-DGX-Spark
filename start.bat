@@ -18,4 +18,9 @@ if not defined WSL_DIR (
 
 echo Launching GLM-5.3-Flash in WSL2 (%WSL_DIR%)...
 wsl.exe -u root -- bash -lc "cd '%WSL_DIR%' && ./start.sh %*"
-exit /b %ERRORLEVEL%
+set "RC=%ERRORLEVEL%"
+if not "%RC%"=="0" exit /b %RC%
+
+REM Keep the WSL2 VM alive in the background while tensorfold-native is running.
+powershell.exe -NoProfile -Command "Start-Process wsl -WindowStyle Hidden -ArgumentList '-u','root','--','bash','-lc','pidfile=\"%WSL_DIR%/.state/native.pid\"; while [ -f \"$pidfile\" ] && kill -0 \"$(cat \"$pidfile\")\" 2>/dev/null; do sleep 5; done'" >nul 2>nul
+exit /b 0
