@@ -13,10 +13,7 @@ Serves **GLM-5.3-Flash** from an EXL3 checkpoint on a **single NVIDIA DGX Spark*
 
 - **Engine:** [TensorFold](https://github.com/ashhart/TensorFold) commit `81de26f6` + **58 engine patches** ([patches/engine/](patches/engine/)), built in Docker with Zig `0.17.0` for `sm_121`.
 - **Dual-path EXL3 (`mcg` + `mul1`):** Automatically detects the loaded checkpoint's codebook at startup (`mcg` vs `mul1`) and dispatches dedicated GB10-tuned prefill, decode, L2 prefetch, and DFlash2 cost-table paths for each.
-- **Checkpoints:**
-  - `CYBER=0` (default download): `Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw` (`mul1` 2.5bpw routed experts + native 5/6-bit `mul1` EXL3 dense/attention/`lm_head`, `94.76 GiB` on disk, `~100.17 GiB` in memory, up to `1,685` FP8 KV pages / `862,720` tokens, fits `768K` context with `CONTEXT=auto`)
-  - `CYBER=1`: `Mia-AiLab/GLM-5.3-Flash-DERISKED-Cyber-EXL3-2.33bpw` (`mcg`, ~101 GiB)
-  - `MODEL_ID=Mia-AiLab/GLM-5.3-Flash-EXL3-2.33bpw`: optional `2.33bpw` `mcg` checkpoint (~101 GiB, up to `768K` context)
+- **Checkpoint:** `Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw` (`mul1` 2.5bpw routed experts + native 5/6-bit `mul1` EXL3 dense/attention/`lm_head`, `94.76 GiB` on disk, `~100.17 GiB` in memory, up to `1,685` FP8 KV pages / `862,720` tokens, fits `768K` context with `CONTEXT=auto`)
 
 ## Quick Start
 
@@ -92,7 +89,6 @@ Settings load in order: [scripts/config.sh](scripts/config.sh) defaults < `.env`
 | :--- | :--- | :--- |
 | `MODEL_SOURCE` | `download` | `download` (HuggingFace) or `local` (use `MODEL_DIR`) |
 | `MODEL_DIR` | `$DATA_DIR/model` | Path to checkpoint directory |
-| `CYBER` | `0` | `1` selects `GLM-5.3-Flash-DERISKED-Cyber-EXL3-2.33bpw` |
 | `DRAFTER` | `dflash2` | `dflash2`, `mtp`, or `none` |
 | `DRAFTER_BITS` | `4` | `4` or `0` (BF16) |
 | `PARALLEL` | `4` | Concurrent request slots (`510 MiB` fixed state per stream) |

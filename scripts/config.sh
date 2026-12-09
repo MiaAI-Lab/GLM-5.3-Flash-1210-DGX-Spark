@@ -129,19 +129,14 @@ NFS_DFLASH2_VOLUME="${NFS_DFLASH2_VOLUME:-glm53-dflash2}"
 NFS_OPTS="${NFS_OPTS:-nfsvers=4.2,ro,nconnect=8,rsize=1048576,wsize=1048576,hard,timeo=600}"
 DATA_DIR="${DATA_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/glm53-single-spark}"
 MODEL_SOURCE="${MODEL_SOURCE:-download}"
-# CYBER=0 (default) serves Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw (~94.76 GiB, auto-downloaded when missing).
-# CYBER=1 serves Mia-AiLab/GLM-5.3-Flash-DERISKED-Cyber-EXL3-2.33bpw (~101 GiB), downloaded beside the default model.
-CYBER="${CYBER:-0}"
+# DEFAULT_250_ID (default) serves Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw (~94.76 GiB, auto-downloaded when missing).
 DEFAULT_250_ID="Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw"
-DEFAULT_233_ID="Mia-AiLab/GLM-5.3-Flash-EXL3-2.33bpw"
-CYBER_ID="Mia-AiLab/GLM-5.3-Flash-DERISKED-Cyber-EXL3-2.33bpw"
 # ABLIT=1 serves the Ablit weights (4bpw, abliterated; README "Ablit weights") instead of the published
 # one; 0 (default) the published one. The Ablit repository is gated: fetching it needs HF_TOKEN, from an account that
 # accepted the terms on the model's page. It downloads beside the published checkpoint, which stays in the cache.
 ABLIT="${ABLIT:-0}"
 ABLIT_ID="Mia-AiLab/GLM-5.3-Flash-EXL3-4bpw-TensorFold-Ablit"
 _id="$DEFAULT_250_ID"; _dir=model
-if [[ "$CYBER" == 1 ]]; then _id=$CYBER_ID; _dir=model-cyber; fi
 if [[ "$ABLIT" == 1 ]]; then _id=$ABLIT_ID; _dir=model-ablit; fi
 # FP8=1 serves Z.AI's own release, zai-org/GLM-5.3-Flash, which is published in block FP8 (e4m3 codes, 128 x 128 scales;
 # ~306 GiB, engine patch 0107; README "Block FP8 weights"). It fits four Sparks only (./start-tp4.sh, ./start-tp4-switchless.sh): ~81 GiB of
@@ -153,8 +148,6 @@ MODEL_ID="${MODEL_ID:-$_id}"
 # The pins belong to the checkpoints above; another MODEL_ID needs its own MODEL_REVISION.
 case "$MODEL_ID" in
   "$DEFAULT_250_ID") _rev=f286c77acef9b5bfe7db601b137a4c496afd6bd8 ;;
-  "$DEFAULT_233_ID") _rev=e6fd4917c3bf778c82a1b80d40fa4acf806d6b28 ;;
-  "$CYBER_ID") _rev=c1491ff048173d8c6074cf8839e48df0afd0477b ;;
   Mia-AiLab/GLM-5.3-Flash-EXL3-4bpw-TensorFold) _rev=76c0b5173166d2795dd48860f45d8224817f894c ;;
   "$ABLIT_ID") _rev=57edefd2f5d9b371c8345883304d5af68b52fa24 ;;
   "$FP8_ID") _rev=46a050bec13002ad29ee795c16e61cf4fa3c4a9c ;;
