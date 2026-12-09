@@ -235,6 +235,7 @@ if [[ "$RUNTIME" == auto ]]; then
 fi
 if [[ "$IS_WSL" == 1 ]]; then
   MEMORY_RESERVE_GIB="${MEMORY_RESERVE_GIB:-4.5}"
+  export HF_HUB_DISABLE_XET="${HF_HUB_DISABLE_XET:-1}"
 else
   MEMORY_RESERVE_GIB="${MEMORY_RESERVE_GIB:-6.5}"
 fi
