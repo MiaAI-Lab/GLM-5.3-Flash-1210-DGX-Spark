@@ -14,9 +14,9 @@ Serves **GLM-5.3-Flash** from an EXL3 checkpoint on a **single NVIDIA DGX Spark*
 - **Engine:** [TensorFold](https://github.com/ashhart/TensorFold) commit `81de26f6` + **58 engine patches** ([patches/engine/](patches/engine/)), built in Docker with Zig `0.17.0` for `sm_121`.
 - **Dual-path EXL3 (`mcg` + `mul1`):** Automatically detects the loaded checkpoint's codebook at startup (`mcg` vs `mul1`) and dispatches dedicated GB10-tuned prefill, decode, L2 prefetch, and DFlash2 cost-table paths for each.
 - **Checkpoints:**
-  - `CYBER=0` (default download): `Mia-AiLab/GLM-5.3-Flash-EXL3-2.33bpw` (`mcg`, ~101 GiB, up to `768K` context)
+  - `CYBER=0` (default download): `Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw` (`mul1` 2.5bpw routed experts + native 5/6-bit `mul1` EXL3 dense/attention/`lm_head`, `94.76 GiB` on disk, `~100.17 GiB` in memory, up to `1,685` FP8 KV pages / `862,720` tokens, fits `768K` context with `CONTEXT=auto`)
   - `CYBER=1`: `Mia-AiLab/GLM-5.3-Flash-DERISKED-Cyber-EXL3-2.33bpw` (`mcg`, ~101 GiB)
-  - `MODEL_SOURCE=local`: supports `GLM-5.3-Flash-EXL3-2.5bpw` (`mul1` 2.5bpw routed experts + native 5/6-bit `mul1` EXL3 dense/attention/`lm_head`, 94.76 GiB on disk, ~100.17 GiB in memory, up to `1,685` FP8 KV pages / `862,720` tokens)
+  - `MODEL_ID=Mia-AiLab/GLM-5.3-Flash-EXL3-2.33bpw`: optional `2.33bpw` `mcg` checkpoint (~101 GiB, up to `768K` context)
 
 ## Quick Start
 
@@ -25,6 +25,17 @@ Serves **GLM-5.3-Flash** from an EXL3 checkpoint on a **single NVIDIA DGX Spark*
 ./stop.sh             # drain and stop container, archive logs (logs/glm53-spark-*.tar.gz)
 DRY_RUN=1 ./start.sh  # print the full plan without changing anything
 ```
+
+### Windows / RTX Spark (WSL2)
+
+On Windows 11 ARM64 with an NVIDIA RTX Spark (`sm_121`) and WSL2 (Ubuntu 24.04 + CUDA for WSL, no Docker needed):
+
+```bat
+start.bat             :: builds & runs natively in WSL2 (RUNTIME=native auto-detected)
+stop.bat              :: drains & stops the WSL2 server and archives logs
+```
+
+Make sure `%USERPROFILE%\.wslconfig` allocates at least `memory=110GB` (and `swap=16GB`) before starting.
 
 `./start.sh restart` rebuilds if needed and restarts cleanly. The OpenAI-compatible API listens on `http://0.0.0.0:8888/v1` (model name `GLM-5.3-Flash`).
 

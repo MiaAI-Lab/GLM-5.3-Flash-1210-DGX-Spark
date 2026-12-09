@@ -31,6 +31,12 @@ sys.exit(1) if type(n) is not int or n < 0 else print(n)' 2>/dev/null) || open='
   fi
 }
 if [[ "$DRY_RUN" == 1 ]]; then
+  if [[ "$RUNTIME" == native ]]; then
+    log "Stop native rank 0 (up to $STOP_TIMEOUT s):"
+    plan kill -TERM '<native.pid>'
+    log "  Save output as $LOG_DIR/glm53-spark-<timestamp>.tar.gz; keep the newest $LOG_KEEP archives."
+    exit 0
+  fi
   if [[ "$TP" == 1 || -z "$WORKER" ]]; then
     log "Stop the container only if it carries the label tf.recipe=glm53-spark (up to $STOP_TIMEOUT s):"
     plan docker stop -t "$STOP_TIMEOUT" "$CONTAINER_NAME"
@@ -46,6 +52,39 @@ if [[ "$DRY_RUN" == 1 ]]; then
   fi
   exit 0
 fi
+if [[ "$RUNTIME" == native ]]; then
+  if [[ "${GLM_STOP_LOCK_HELD:-0}" != 1 ]]; then
+    mkdir -p "$STATE_DIR"
+    exec 8>"$STATE_DIR/start.lock"
+    flock -n 8 || fail E_LOCK 'Another start, stop or preparation is in progress.'
+  fi
+  if ! native_is_running; then
+    rm -f "$(native_pid_file)"
+    log 'No native server is running. Nothing to stop.'; exit 0
+  fi
+  RUN_LOG_DIR=$(readlink -f "$LOG_DIR/current" 2>/dev/null || true)
+  [[ -n "$RUN_LOG_DIR" && -d "$RUN_LOG_DIR" ]] || { RUN_LOG_DIR="$LOG_DIR/run-stopped-$(date -u +%Y%m%dT%H%M%SZ)-$$"; mkdir -p "$RUN_LOG_DIR"; }
+  warn_open_requests
+  native_stop_process
+  mkdir -p "$LOG_DIR"
+  archive="$LOG_DIR/glm53-spark-$(date -u +%Y%m%dT%H%M%SZ)-$$.tar.gz"
+  tar -czf "$archive.tmp" -C "$RUN_LOG_DIR" . || fail E_LOG 'Could not archive logs.'
+  mv -- "$archive.tmp" "$archive"
+  if [[ "$RUN_LOG_DIR" == "$LOG_DIR"/run-* && ! -L "$RUN_LOG_DIR" ]]; then
+    rm -rf -- "$RUN_LOG_DIR"
+    [[ ! -L "$LOG_DIR/current" || "$(readlink -- "$LOG_DIR/current")" != "$RUN_LOG_DIR" ]] || rm -- "$LOG_DIR/current"
+  fi
+  python3 - "$LOG_DIR" "$LOG_KEEP" <<'PY'
+from pathlib import Path
+import sys
+archives = sorted(Path(sys.argv[1]).glob("glm53-spark-*.tar.gz"), key=lambda p: p.stat().st_mtime_ns, reverse=True)
+for path in archives[int(sys.argv[2]):]:
+    path.unlink()
+PY
+  log "Stopped the server. Logs saved to $archive (newest $LOG_KEEP kept)."
+  exit 0
+fi
+
 command -v docker >/dev/null || fail E_DEPENDENCY 'Missing command: docker.'
 docker info >/dev/null 2>&1 || fail E_DOCKER 'Cannot talk to Docker. Start the daemon and check socket permissions.'
 if [[ "${GLM_STOP_LOCK_HELD:-0}" != 1 ]]; then

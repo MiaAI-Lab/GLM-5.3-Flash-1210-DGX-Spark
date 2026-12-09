@@ -22,9 +22,14 @@ at_least() { python3 -c 'import sys; sys.exit(0 if float(sys.argv[1]) >= float(s
 # The two Sparks: ssh, the link, the image and the worker's weights.
 # shellcheck source=scripts/nodes.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/nodes.sh"
+# shellcheck source=scripts/native.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/native.sh"
+NATIVE_PREFIX="${NATIVE_PREFIX:-$(native_prefix_default)}"
 
 validate_config() {
   local key path
+  [[ "$RUNTIME" =~ ^(docker|native)$ ]] || fail E_CONFIG 'RUNTIME must be auto, docker or native.'
+  [[ "$RUNTIME" != native || "$TP" == 1 ]] || fail E_CONFIG 'RUNTIME=native only supports TP=1 (single Spark).'
   [[ "$DRY_RUN" =~ ^[01]$ ]] || fail E_CONFIG 'DRY_RUN must be 0 or 1.'
   [[ "$MODEL_SOURCE" =~ ^(local|download)$ ]] || fail E_CONFIG 'MODEL_SOURCE must be local or download.'
   [[ "$DRAFTER" =~ ^(dflash2|mtp|none)$ ]] || fail E_CONFIG 'DRAFTER must be dflash2, mtp or none.'
@@ -174,7 +179,10 @@ set_image() {
   } | sha256sum | cut -c1-12)
   IMAGE=${IMAGE:-$IMAGE_REPO:$PATCHES_HASH}
 }
-image_ready() { [[ "$(docker image inspect -f '{{index .Config.Labels "tf.patches"}}' "$IMAGE" 2>/dev/null || true)" == "$PATCHES_HASH" ]]; }
+image_ready() {
+  if [[ "$RUNTIME" == native ]]; then native_image_ready; return $?; fi
+  [[ "$(docker image inspect -f '{{index .Config.Labels "tf.patches"}}' "$IMAGE" 2>/dev/null || true)" == "$PATCHES_HASH" ]]
+}
 
 # Docker can hand a container the GPU. Two mechanisms are in the field and both are fine: an `nvidia` runtime
 # registered with the daemon, or the NVIDIA Container Toolkit's prestart hook, which `--gpus` uses with plain runc --
@@ -196,6 +204,14 @@ nvidia_docker_ready() {
 }
 
 check_platform() {
+  if [[ "$RUNTIME" == native ]]; then
+    local cmd
+    for cmd in curl python3 flock gzip tar sha256sum nvidia-smi awk; do
+      command -v "$cmd" >/dev/null || fail E_DEPENDENCY "Missing command: $cmd. See README requirements."
+    done
+    native_check_platform
+    return 0
+  fi
   local cmd
   local -a req=(docker curl python3 flock gzip tar sha256sum nvidia-smi awk)
   [[ "$TP" == 1 ]] || req+=(ssh rsync ip)
@@ -304,8 +320,12 @@ check_disk() {
   fi
   if [[ "$DRAFTER" == dflash2 ]] && ! drafter_ready; then paths+=("$DFLASH2_DIR"); sizes+=("$DFLASH2_FREE_GIB"); labels+=(DFlash2); fi
   if ! image_ready; then
-    docker_root=$(docker info --format '{{.DockerRootDir}}') || fail E_DISK 'Cannot locate Docker storage.'
-    paths+=("$docker_root"); sizes+=("$IMAGE_FREE_GIB"); labels+=(image)
+    if [[ "$RUNTIME" == native ]]; then
+      paths+=("$NATIVE_PREFIX"); sizes+=("$IMAGE_FREE_GIB"); labels+=(build)
+    else
+      docker_root=$(docker info --format '{{.DockerRootDir}}') || fail E_DISK 'Cannot locate Docker storage.'
+      paths+=("$docker_root"); sizes+=("$IMAGE_FREE_GIB"); labels+=(image)
+    fi
   fi
   local -A need_by_device=() free_by_device=() names_by_device=()
   for (( i=0; i<${#paths[@]}; i++ )); do
@@ -341,6 +361,7 @@ check_worker_disk() {
 }
 
 prepare_image() {
+  if [[ "$RUNTIME" == native ]]; then native_prepare_engine; return 0; fi
   local -a build_flags=()
   read -r -a build_flags <<< "$DOCKER_BUILD_FLAGS"
   if [[ ! -f "$REPO_ROOT/docker/Dockerfile" ]]; then

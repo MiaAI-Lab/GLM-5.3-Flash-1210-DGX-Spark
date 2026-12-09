@@ -42,6 +42,8 @@ IMAGE="${IMAGE:-}"                               # empty: tensorfold-glm53-spark
 WITH_VIDEO="${WITH_VIDEO:-1}"
 IMAGE_REPO="${IMAGE_REPO:-tensorfold-glm53-spark}"
 DOCKER_BUILD_FLAGS="${DOCKER_BUILD_FLAGS:-}"     # extra docker build flags, word-split (e.g. --progress=plain)
+RUNTIME="${RUNTIME:-auto}"                       # auto | docker | native (native: no Docker, e.g. WSL2 on RTX Spark)
+NATIVE_PREFIX="${NATIVE_PREFIX:-}"               # empty: /opt/tensorfold-glm53 (if root/writable) else $DATA_DIR/native
 TF_BIN="${TF_BIN:-/usr/local/bin/tensorfold-native}"
 CONTAINER_NAME="${CONTAINER_NAME:-glm53-spark}"  # never a DeepSeek recipe's container on these Sparks
 CONTAINER_USER="${CONTAINER_USER-$(id -u):$(id -g)}"   # empty or root: run the ranks as root
@@ -127,9 +129,10 @@ NFS_DFLASH2_VOLUME="${NFS_DFLASH2_VOLUME:-glm53-dflash2}"
 NFS_OPTS="${NFS_OPTS:-nfsvers=4.2,ro,nconnect=8,rsize=1048576,wsize=1048576,hard,timeo=600}"
 DATA_DIR="${DATA_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/glm53-single-spark}"
 MODEL_SOURCE="${MODEL_SOURCE:-download}"
-# CYBER=0 (default) serves Mia-AiLab/GLM-5.3-Flash-EXL3-2.33bpw (~101 GiB, auto-downloaded when missing).
+# CYBER=0 (default) serves Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw (~94.76 GiB, auto-downloaded when missing).
 # CYBER=1 serves Mia-AiLab/GLM-5.3-Flash-DERISKED-Cyber-EXL3-2.33bpw (~101 GiB), downloaded beside the default model.
 CYBER="${CYBER:-0}"
+DEFAULT_250_ID="Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw"
 DEFAULT_233_ID="Mia-AiLab/GLM-5.3-Flash-EXL3-2.33bpw"
 CYBER_ID="Mia-AiLab/GLM-5.3-Flash-DERISKED-Cyber-EXL3-2.33bpw"
 # ABLIT=1 serves the Ablit weights (4bpw, abliterated; README "Ablit weights") instead of the published
@@ -137,7 +140,7 @@ CYBER_ID="Mia-AiLab/GLM-5.3-Flash-DERISKED-Cyber-EXL3-2.33bpw"
 # accepted the terms on the model's page. It downloads beside the published checkpoint, which stays in the cache.
 ABLIT="${ABLIT:-0}"
 ABLIT_ID="Mia-AiLab/GLM-5.3-Flash-EXL3-4bpw-TensorFold-Ablit"
-_id="$DEFAULT_233_ID"; _dir=model
+_id="$DEFAULT_250_ID"; _dir=model
 if [[ "$CYBER" == 1 ]]; then _id=$CYBER_ID; _dir=model-cyber; fi
 if [[ "$ABLIT" == 1 ]]; then _id=$ABLIT_ID; _dir=model-ablit; fi
 # FP8=1 serves Z.AI's own release, zai-org/GLM-5.3-Flash, which is published in block FP8 (e4m3 codes, 128 x 128 scales;
@@ -149,6 +152,7 @@ if [[ "$FP8" == 1 ]]; then _id=$FP8_ID; _dir=model-fp8; fi
 MODEL_ID="${MODEL_ID:-$_id}"
 # The pins belong to the checkpoints above; another MODEL_ID needs its own MODEL_REVISION.
 case "$MODEL_ID" in
+  "$DEFAULT_250_ID") _rev=f286c77acef9b5bfe7db601b137a4c496afd6bd8 ;;
   "$DEFAULT_233_ID") _rev=e6fd4917c3bf778c82a1b80d40fa4acf806d6b28 ;;
   "$CYBER_ID") _rev=c1491ff048173d8c6074cf8839e48df0afd0477b ;;
   Mia-AiLab/GLM-5.3-Flash-EXL3-4bpw-TensorFold) _rev=76c0b5173166d2795dd48860f45d8224817f894c ;;
@@ -225,7 +229,22 @@ fi
 # max(4 GiB, MemTotal/10), about 11.9 GiB on a 128 GB Spark; its floor is 2. 6.5 everywhere since 2026-11-11 (it was 12;
 # the pair ran 9.5). Raise it when a long session pushes a Spark toward its floor: rank 0 also carries the HTTP server
 # and the vision tower.
-MEMORY_RESERVE_GIB="${MEMORY_RESERVE_GIB:-6.5}"
+IS_WSL=0
+if grep -qi microsoft /proc/version 2>/dev/null; then IS_WSL=1; fi
+if [[ "$RUNTIME" == auto ]]; then
+  if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+    RUNTIME=docker
+  elif [[ "$TP" == 1 ]] && { [[ "$IS_WSL" == 1 ]] || command -v nvcc >/dev/null 2>&1 || [[ -x /usr/local/cuda/bin/nvcc ]]; }; then
+    RUNTIME=native
+  else
+    RUNTIME=docker
+  fi
+fi
+if [[ "$IS_WSL" == 1 ]]; then
+  MEMORY_RESERVE_GIB="${MEMORY_RESERVE_GIB:-4.5}"
+else
+  MEMORY_RESERVE_GIB="${MEMORY_RESERVE_GIB:-6.5}"
+fi
 # CACHE_FIRST=1 (engine patch 0112, TF_PROMPT_CACHE_FIRST): PROMPT_CACHE_GIB is set aside before the room is counted
 # in whole CONTEXT windows, so the PARALLEL streams share the pages left (one window at least) instead of the cache
 # getting what whole windows leave. 0: windows first. On by default since 2026-11-11: at a 6.5 reserve windows-first
@@ -334,7 +353,11 @@ SMOKE_TIMEOUT="${SMOKE_TIMEOUT:-180}"
 STOP_TIMEOUT="${STOP_TIMEOUT:-45}"               # docker stop grace: rank 0 drains for TF_DRAIN_S (20 s) first
 # Memory a Spark must have available before a start, counted as the engine counts it (MemAvailable plus the parked
 # per-CPU pages; scripts/memavail.sh). The model is about 82 GiB a rank, and the reserve and the KV pool come on top.
-MIN_AVAIL_GIB="${MIN_AVAIL_GIB:-100}"
+if [[ "$IS_WSL" == 1 ]]; then
+  MIN_AVAIL_GIB="${MIN_AVAIL_GIB:-90}"
+else
+  MIN_AVAIL_GIB="${MIN_AVAIL_GIB:-100}"
+fi
 IMAGE_FREE_GIB="${IMAGE_FREE_GIB:-40}"
 if [[ "$FP8" == 1 ]]; then MODEL_FREE_GIB="${MODEL_FREE_GIB:-320}"
 elif [[ "$ABLIT" == 1 || "$MODEL_ID" == *4bpw* ]]; then MODEL_FREE_GIB="${MODEL_FREE_GIB:-180}"

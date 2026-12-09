@@ -299,8 +299,14 @@ show_ranks() {
 # --- logs ------------------------------------------------------------------------------------------------------------
 # Each rank is PID 1 in its own container, so its output is Docker's to keep: nothing wraps it and SIGTERM reaches the
 # engine itself. collect_logs copies both ranks' output into the run directory, for the fit parser and the archive.
+rank0_running() {
+  if [[ "$RUNTIME" == native ]]; then native_is_running; return $?; fi
+  [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || true)" == true ]]
+}
+
 collect_logs() {
   [[ -n "${RUN_LOG_DIR:-}" && -d "$RUN_LOG_DIR" ]] || return 0
+  if [[ "$RUNTIME" == native ]]; then return 0; fi
   docker logs "$CONTAINER_NAME" > "$RUN_LOG_DIR/rank0.log" 2>&1 || true
   (( TP == 1 )) || wssh docker logs "$CONTAINER_NAME" > "$RUN_LOG_DIR/rank1.log" 2>&1 || true
 }
@@ -326,7 +332,7 @@ start_memguard() {
     # The worker's figure is taken about every 10 s (it costs an ssh round trip); this Spark's at every tick.
     every=$(( 10 / MEMGUARD_INTERVAL_S )); (( every > 0 )) || every=1
     while sleep "$MEMGUARD_INTERVAL_S"; do
-      [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || true)" == true ]] || exit 0
+      rank0_running || exit 0
       here=$(mem_avail_gb | awk '{print $1}')
       if (( TP > 1 )) && (( tick % every == 0 )); then there=$(worker_avail_gib || true); fi
       tick=$(( tick + 1 ))
@@ -430,6 +436,10 @@ launch() {
 
   # rank 0 here
   rank_env_args 0
+  if [[ "$RUNTIME" == native ]]; then
+    native_start_rank0
+    return 0
+  fi
   mounts=(-v "$MODEL_DIR:/model:ro" "${OVERLAY_MOUNT[@]}")
   [[ "$DRAFTER" != dflash2 ]] || mounts+=(-v "$DFLASH2_DIR:/dflash2:ro")
   [[ -z "$TEMPLATE_FILE" ]] || mounts+=(-v "$TEMPLATE_FILE:/templates/chat_template.jinja:ro")
@@ -455,11 +465,15 @@ stop_follower() { kill "${log_follower:-}" 2>/dev/null || true; wait "${log_foll
 # 0 once /health answers (rank 0 listens only after every rank loaded and agreed); 1 when a container stopped.
 wait_ready() {
   local started=$SECONDS heartbeat=$SECONDS
-  docker logs --follow --tail 5 "$CONTAINER_NAME" 8>&- & # closes fd 8: a follower left behind must not hold start.lock
+  if [[ "$RUNTIME" == native ]]; then
+    tail -n 5 -F "$RUN_LOG_DIR/rank0.log" 8>&- 2>/dev/null &
+  else
+    docker logs --follow --tail 5 "$CONTAINER_NAME" 8>&- & # closes fd 8: a follower left behind must not hold start.lock
+  fi
   log_follower=$!
   trap stop_follower EXIT
   until curl --fail --silent --max-time 5 "$URL/health" >/dev/null 2>&1; do
-    if [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || true)" != true ]]; then
+    if ! rank0_running; then
       stop_follower; return 1
     fi
     # The worker is asked every sixth turn (about 30 s): rank 0 stops by itself when its follower goes, so this only
@@ -627,20 +641,25 @@ else
   mkdir -p "$STATE_DIR"
   exec 8>"$STATE_DIR/start.lock"
   flock -n 8 || fail E_LOCK 'Another start, stop or preparation is in progress.'
-  running=$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || true)
-  if [[ "$running" == true && "$MODE" == start ]]; then
+  if rank0_running && [[ "$MODE" == start ]]; then
     log "$CONTAINER_NAME is already running. Endpoint: $URL/v1"
     log 'Use ./start.sh restart to apply changed settings, or ./stop.sh to stop it.'
-    RUN_LOG_DIR=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/logs"}}{{.Source}}{{end}}{{end}}' "$CONTAINER_NAME")
-    [[ -n "$RUN_LOG_DIR" && -d "$RUN_LOG_DIR" ]] || RUN_LOG_DIR=$(readlink -f "$LOG_DIR/current" 2>/dev/null || true)
-    [[ -d "$RUN_LOG_DIR" ]] || fail E_LOG 'The running container has no accessible log directory. Inspect its mounts.'
+    if [[ "$RUNTIME" == native ]]; then
+      RUN_LOG_DIR=$(readlink -f "$LOG_DIR/current" 2>/dev/null || true)
+    else
+      RUN_LOG_DIR=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/logs"}}{{.Source}}{{end}}{{end}}' "$CONTAINER_NAME")
+      [[ -n "$RUN_LOG_DIR" && -d "$RUN_LOG_DIR" ]] || RUN_LOG_DIR=$(readlink -f "$LOG_DIR/current" 2>/dev/null || true)
+    fi
+    [[ -d "$RUN_LOG_DIR" ]] || fail E_LOG 'The running server has no accessible log directory.'
     (( TP == 1 )) || detect_link
     wait_ready || { show_failure; fail E_START "The server exited. Inspect $LOG_DIR/current/rank*.log; ./stop.sh archives them."; }
     finish_start
     exit 0
   fi
   # Settings are validated before an existing server is stopped; its logs are archived first.
-  if docker container inspect "$CONTAINER_NAME" >/dev/null 2>&1 || { (( TP > 1 )) && wssh docker container inspect "$CONTAINER_NAME" >/dev/null 2>&1; }; then
+  if [[ "$RUNTIME" == native ]]; then
+    if native_is_running; then GLM_STOP_LOCK_HELD=1 "$REPO_ROOT/stop.sh"; fi
+  elif docker container inspect "$CONTAINER_NAME" >/dev/null 2>&1 || { (( TP > 1 )) && wssh docker container inspect "$CONTAINER_NAME" >/dev/null 2>&1; }; then
     GLM_STOP_LOCK_HELD=1 "$REPO_ROOT/stop.sh"
   fi
   check_gpu
