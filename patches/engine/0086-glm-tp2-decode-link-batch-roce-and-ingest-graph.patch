@@ -1,0 +1,584 @@
+diff --git a/zig/src/families/glm/cuda_follow.zig b/zig/src/families/glm/cuda_follow.zig
+index 8b85c08..8381e73 100644
+--- a/zig/src/families/glm/cuda_follow.zig
++++ b/zig/src/families/glm/cuda_follow.zig
+@@ -16,7 +16,7 @@ const sparse = @import("cuda_sparse.zig");
+ const prompt_pair = @import("cuda_prompt_pair.zig");
+ const Engine = engine.Engine;
+ 
+-pub const Kind = enum(u32) { begin = 1, prefill, verify, keep, draft, end, drop, release, chunk, shared, image, block, many, redraw, idle, snapshots, pool, form, cuts, layout };
++pub const Kind = enum(u32) { begin = 1, prefill, verify, keep, draft, end, drop, release, chunk, shared, image, block, many, redraw, idle, snapshots, pool, form, cuts, layout, keep_many, keep_and_block };
+ 
+ /// One step as it crosses: 64 bytes, then `n` u32 ids.
+ pub const Header = extern struct {
+@@ -44,6 +44,19 @@ const inline_ids = 48;
+ const first_bytes = 64 + inline_ids * 4;
+ pub const put_ids = 96 - 16;
+ 
++var link_roce_mode: std.atomic.Value(u8) = .init(0); // 0=unchecked, 1=off, 2=post-verify only (default), 3=verify+block
++fn linkRoceMode() u8 {
++    const v = link_roce_mode.load(.monotonic);
++    if (v != 0) return v;
++    const mode: u8 = if (std.c.getenv("TF_GLM_LINK_ROCE")) |s| switch (s[0]) {
++        '0' => 1,
++        '2' => 3,
++        else => 2,
++    } else 2;
++    link_roce_mode.store(mode, .monotonic);
++    return mode;
++}
++
+ /// The most ids one step carries (a prompt at the engine's capacity).
+ pub const Link = struct {
+     d: *const cuda.Driver,
+@@ -55,6 +68,12 @@ pub const Link = struct {
+     gpa: std.mem.Allocator,
+     wait: bool, // TF_GLM_LINK_WAIT=1: every step uploaded and waited for, as before the put
+     asleep: bool = false, // rank 0: the other ranks sleep on their lines (cuda.tp_watch) until its next step
++    fast: ?*cuda.roce.Gather = null, // TP=2 steady-state RoCE control fast-path (zero idle-spin risk)
++    hbuf: ?cuda.HostBuffer = null, // 2 ping-pong slots of 2 * first_bytes mapped host buffer for RoCE control gather
++    hdev: u64 = 0,
++    rank: usize = 0,
++    next_roce: bool = false, // set after verify/shared/(block/keep_and_block) on both ranks: next inline message crosses RoCE
++    roce_slot: u1 = 0, // ping-pong slot toggled in lockstep on both ranks for every RoCE control message
+ 
+     pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, lib: *const cuda.nccl.Library, comm: cuda.nccl.Comm, stream: cuda.Stream, asked_ids: usize) !Link {
+         const max_ids = @max(asked_ids, prompt_wire.words);
+@@ -67,7 +86,23 @@ pub const Link = struct {
+         return .{ .d = d, .lib = lib, .comm = comm, .stream = stream, .buf = buf, .ids = try gpa.alloc(u32, max_ids), .gpa = gpa, .wait = wait };
+     }
+ 
++    pub fn attachRoce(l: *Link, fast: ?*cuda.roce.Gather, rank: usize, world: usize) void {
++        if (world != 2 or linkRoceMode() <= 1) return;
++        const g = fast orelse return;
++        if (!g.fits(first_bytes)) return;
++        var hb = cuda.HostBuffer.allocMapped(l.d, 4 * first_bytes) catch return;
++        const dp = hb.device() catch {
++            hb.free();
++            return;
++        };
++        l.fast = g;
++        l.hbuf = hb;
++        l.hdev = dp;
++        l.rank = rank;
++    }
++
+     pub fn deinit(l: *Link) void {
++        if (l.hbuf) |*hb| hb.free();
+         l.gpa.free(l.ids);
+         l.buf.free();
+     }
+@@ -81,11 +116,33 @@ pub const Link = struct {
+         try l.lib.check(l.lib.api.ncclBroadcast(l.buf.ptr, l.buf.ptr, bytes, .u8, 0, l.comm, l.stream.handle), "ncclBroadcast");
+     }
+ 
++    fn isRoceFollowKind(kind_raw: u32) bool {
++        if (kind_raw == @backingInt(Kind.verify) or kind_raw == @backingInt(Kind.shared)) return true;
++        if (linkRoceMode() >= 3 and (kind_raw == @backingInt(Kind.block) or kind_raw == @backingInt(Kind.keep_and_block))) return true;
++        return false;
++    }
++
+     /// Rank 0: the step and ids to every rank; up to `put_ids` ids go by `put` unwaited, longer ones upload and wait.
+     pub fn send(l: *Link, put: cuda.Function, h: Header, ids: []const u32) !void {
+         if (ids.len > l.ids.len) return error.TooManyIds;
+         var hh = h;
+         hh.n = @intCast(ids.len);
++        const use_roce = l.next_roce and l.fast != null and l.hbuf != null;
++        l.next_roce = false;
++        if (use_roce) {
++            const hb = l.hbuf.?;
++            const slot_off: usize = @as(usize, l.roce_slot) * 2 * first_bytes;
++            l.roce_slot ^= 1;
++            @memcpy(hb.bytes[slot_off..][0..@sizeOf(Header)], std.mem.asBytes(&hh));
++            if (ids.len > 0 and ids.len <= inline_ids) @memcpy(hb.bytes[slot_off + 64 ..][0 .. ids.len * 4], std.mem.sliceAsBytes(ids));
++            try l.fast.?.gather(l.stream.handle, l.hdev + slot_off, l.hdev + slot_off, first_bytes);
++            if (ids.len > inline_ids) {
++                try l.buf.uploadAsync(64, std.mem.sliceAsBytes(ids), l.stream.handle);
++                try l.bcast(64 + ids.len * 4);
++            }
++            if (isRoceFollowKind(hh.kind)) l.next_roce = true;
++            return;
++        }
+         if (!l.wait and ids.len <= put_ids) {
+             var w: Words = undefined;
+             @memcpy(w.w[0..16], std.mem.bytesAsSlice(u32, std.mem.asBytes(&hh)));
+@@ -97,6 +154,7 @@ pub const Link = struct {
+             try cuda_pdl.launch(put, .{ .grid = .{ .x = 1 }, .block = .{ .x = 128 } }, l.stream, &a);
+             try l.post(first_bytes);
+             if (ids.len > inline_ids) try l.post(64 + ids.len * 4);
++            if (isRoceFollowKind(hh.kind)) l.next_roce = true;
+             return;
+         }
+         try l.buf.uploadAsync(0, std.mem.asBytes(&hh), l.stream.handle);
+@@ -106,6 +164,7 @@ pub const Link = struct {
+             try l.buf.uploadAsync(64, std.mem.sliceAsBytes(ids), l.stream.handle);
+             try l.bcast(64 + ids.len * 4);
+         }
++        if (isRoceFollowKind(hh.kind)) l.next_roce = true;
+     }
+ 
+     /// `bytes` at `ptr` from rank 0 into every rank's `ptr` (image rows: the follower's buffer is the same size).
+@@ -116,6 +175,26 @@ pub const Link = struct {
+ 
+     /// Other ranks: the next step and its ids (valid until the next receive).
+     pub fn receive(l: *Link) !struct { h: Header, ids: []const u32 } {
++        const use_roce = l.next_roce and l.fast != null and l.hbuf != null;
++        l.next_roce = false;
++        if (use_roce) {
++            const slot_off: usize = @as(usize, l.roce_slot) * 2 * first_bytes;
++            l.roce_slot ^= 1;
++            try l.fast.?.gather(l.stream.handle, l.hdev + slot_off + l.rank * first_bytes, l.hdev + slot_off, first_bytes);
++            try l.stream.synchronize();
++            try l.fast.?.check();
++            const hb = l.hbuf.?;
++            const h = std.mem.bytesAsValue(Header, hb.bytes[slot_off..][0..@sizeOf(Header)]).*;
++            if (h.n > l.ids.len) return error.TooManyIds;
++            if (h.n > inline_ids) {
++                try l.bcast(64 + h.n * 4);
++                try l.buf.download(64, std.mem.sliceAsBytes(l.ids[0..h.n]));
++            } else if (h.n > 0) {
++                @memcpy(l.ids[0..h.n], std.mem.bytesAsSlice(u32, hb.bytes[slot_off + 64 ..][0 .. h.n * 4]));
++            }
++            if (isRoceFollowKind(h.kind)) l.next_roce = true;
++            return .{ .h = h, .ids = l.ids[0..h.n] };
++        }
+         try l.bcast(first_bytes);
+         var first: [first_bytes]u8 align(8) = undefined;
+         try l.buf.download(0, &first);
+@@ -127,6 +206,7 @@ pub const Link = struct {
+         } else if (h.n > 0) {
+             @memcpy(l.ids[0..h.n], std.mem.bytesAsSlice(u32, first[64..][0 .. h.n * 4]));
+         }
++        if (isRoceFollowKind(h.kind)) l.next_roce = true;
+         return .{ .h = h, .ids = l.ids[0..h.n] };
+     }
+ };
+@@ -180,7 +260,8 @@ pub const Leader = struct {
+     fn flush(x: Leader) !void {
+         const d = &x.e.dropped;
+         while (d.items.len > 0) {
+-            const n = @min(d.items.len, x.link.ids.len);
++            const cap = if (x.link.next_roce) inline_ids else x.link.ids.len;
++            const n = @min(d.items.len, cap);
+             try x.send(.{ .kind = @backingInt(Kind.drop) }, d.items[0..n]);
+             d.replaceRangeAssumeCapacity(0, n, &.{});
+         }
+@@ -318,6 +399,42 @@ pub const Leader = struct {
+         try x.e.keep(n);
+     }
+ 
++    /// Batched keep for `keeps` (each `{slot, kept_rows}`) in one control message.
++    pub fn keepMany(x: Leader, keeps: []const [2]u32) !void {
++        if (keeps.len == 0) return;
++        if (keeps.len > engine.max_shared) return error.WindowTooWide;
++        try x.flush();
++        var buf: [2 * engine.max_shared]u32 = undefined;
++        for (keeps, 0..) |kv, i| {
++            buf[2 * i] = kv[0];
++            buf[2 * i + 1] = kv[1];
++        }
++        try x.send(.{ .kind = @backingInt(Kind.keep_many), .depth = @intCast(keeps.len) }, buf[0 .. 2 * keeps.len]);
++        for (keeps) |kv| {
++            try x.e.bind(kv[0]);
++            try x.e.keep(kv[1]);
++        }
++    }
++
++    /// Fused batched keep + DFlash2 block round in one control message (eliminates 1..4 IPC round-trips/round).
++    pub fn keepAndBlock(x: Leader, keeps: []const [2]u32, reqs: []dflash.Req) !void {
++        if (keeps.len > engine.max_shared or reqs.len == 0 or reqs.len > dflash.MAX_S) return error.TooManyStreams;
++        try x.flush();
++        var buf: [2 * engine.max_shared + 3 * dflash.MAX_S]u32 = undefined;
++        for (keeps, 0..) |kv, i| {
++            buf[2 * i] = kv[0];
++            buf[2 * i + 1] = kv[1];
++        }
++        const off = 2 * keeps.len;
++        for (reqs, 0..) |q, i| buf[off + 3 * i ..][0..3].* = .{ q.slot, @intCast(q.n), q.anchor };
++        try x.send(.{ .kind = @backingInt(Kind.keep_and_block), .a = keeps.len, .depth = @intCast(reqs.len), .flags = @import("dflash_proposals.zig").mask(reqs) }, buf[0 .. off + 3 * reqs.len]);
++        for (keeps) |kv| {
++            try x.e.bind(kv[0]);
++            try x.e.keep(kv[1]);
++        }
++        try x.e.draftBlock(reqs);
++    }
++
+     /// Structured output's first token: every rank gathers the prompt's last row again, rank 0 draws it among `bits`.
+     pub fn redraw(x: Leader, len: usize, bits: u64) !u32 {
+         try x.flush();
+@@ -382,7 +499,7 @@ pub fn follow(e: *Engine, link: *Link) !void {
+         const step = try link.receive();
+         const h = step.h;
+         const kind: Kind = @fromBackingInt(@intCast(h.kind));
+-        if (kind != .end and kind != .drop and kind != .shared and kind != .block and kind != .many and kind != .idle and kind != .snapshots and kind != .pool and kind != .form and kind != .layout) try e.bind(h.slot);
++        if (kind != .end and kind != .drop and kind != .shared and kind != .block and kind != .many and kind != .idle and kind != .snapshots and kind != .pool and kind != .form and kind != .layout and kind != .keep_many and kind != .keep_and_block) try e.bind(h.slot);
+         e.prompt_logprobs = if (promptRows(h)) .{} else null;
+         e.structured = structuredStep(h); // rank 0 alone masks them
+         switch (kind) {
+@@ -439,6 +556,27 @@ pub fn follow(e: *Engine, link: *Link) !void {
+                 try e.prefillMany(decoded, &firsts);
+             },
+             .keep => try e.keep(@intCast(h.a)),
++            .keep_many => {
++                const k = h.depth;
++                if (k == 0 or k > engine.max_shared or step.ids.len != 2 * k) return error.BadStep;
++                for (0..k) |i| {
++                    try e.bind(step.ids[2 * i]);
++                    try e.keep(step.ids[2 * i + 1]);
++                }
++            },
++            .keep_and_block => {
++                const nk: usize = std.math.cast(usize, h.a) orelse return error.BadStep;
++                const k = h.depth;
++                if (nk > engine.max_shared or k == 0 or k > dflash.MAX_S or step.ids.len != 2 * nk + 3 * k) return error.BadStep;
++                for (0..nk) |i| {
++                    try e.bind(step.ids[2 * i]);
++                    try e.keep(step.ids[2 * i + 1]);
++                }
++                const off = 2 * nk;
++                var reqs: [dflash.MAX_S]dflash.Req = undefined;
++                for (reqs[0..k], 0..) |*q, i| q.* = .{ .slot = step.ids[off + 3 * i], .pos = 0, .n = step.ids[off + 3 * i + 1], .anchor = step.ids[off + 3 * i + 2], .propose = @import("dflash_proposals.zig").enabled(h.flags, i) };
++                try e.draftBlock(reqs[0..k]);
++            },
+             .form => e.m.experts.fact = h.a != 0,
+             .draft => {
+                 const ids = try e.gpa.dupe(u32, step.ids);
+diff --git a/zig/src/families/glm/cuda_lanes.zig b/zig/src/families/glm/cuda_lanes.zig
+index 7b1e6ce..a8f8fea 100644
+--- a/zig/src/families/glm/cuda_lanes.zig
++++ b/zig/src/families/glm/cuda_lanes.zig
+@@ -41,6 +41,34 @@ pub const Lanes = struct {
+     next: u64 = 0,
+     bits: ?cuda.HostBuffer = null, // structured output's grammar words (shared_rows rows), device-read, at first use
+     bits_dev: u64 = 0,
++    pending_keeps: [engine.max_shared][2]u32 = undefined, // deferred (slot, kept) to fuse into keep_and_block
++    pending_keeps_n: usize = 0,
++
++    var link_batch_mode: std.atomic.Value(u8) = .init(0); // 0=unchecked, 1=off, 2=on
++    fn linkBatchOn() bool {
++        const v = link_batch_mode.load(.monotonic);
++        if (v != 0) return v == 2;
++        const mode: u8 = if (std.c.getenv("TF_GLM_LINK_BATCH")) |s| (if (s[0] == '0') 1 else 2) else 2;
++        link_batch_mode.store(mode, .monotonic);
++        return mode == 2;
++    }
++
++    fn flushKeeps(self: *Lanes) !void {
++        if (self.pending_keeps_n == 0) return;
++        const n = self.pending_keeps_n;
++        var tmp: [engine.max_shared][2]u32 = undefined;
++        @memcpy(tmp[0..n], self.pending_keeps[0..n]);
++        self.pending_keeps_n = 0;
++        try self.x.keepMany(tmp[0..n]);
++    }
++
++    fn pendingKeepFor(self: *const Lanes, slot: u32) usize {
++        var total: usize = 0;
++        for (self.pending_keeps[0..self.pending_keeps_n]) |kv| {
++            if (kv[0] == slot) total += kv[1];
++        }
++        return total;
++    }
+ 
+     pub fn deinit(self: *Lanes) void {
+         if (self.bits) |*b| b.free();
+@@ -200,6 +228,7 @@ fn allocLambdaOn() bool {
+ 
+     /// The stream's sequence bound, its last verify committed (`kept` rows, else all of them).
+     fn bind(self: *Lanes, s: *const lanes.Stream, kept: ?usize) !*Lane {
++        try self.flushKeeps();
+         const l = self.lanes.getPtr(s) orelse return error.UnknownStream;
+         try self.x.bind(l.slot);
+         if (l.pending_rows) |rows| try self.x.keep(kept orelse rows);
+@@ -215,6 +244,7 @@ fn allocLambdaOn() bool {
+ 
+     fn prefillFn(ptr: *anyopaque, s: *lanes.Stream) anyerror!void {
+         const self = of(ptr);
++        try self.flushKeeps();
+         const from = try self.opening(s);
+         try self.images(s, from);
+         var sink: Sink = .{ .gpa = self.x.e.gpa, .s = s };
+@@ -228,6 +258,7 @@ fn allocLambdaOn() bool {
+ 
+     fn prefillManyFn(ptr: *anyopaque, ss: []const *lanes.Stream) anyerror!bool {
+         const self = of(ptr);
++        try self.flushKeeps();
+         if (!self.x.e.m.tiled or ss.len > engine.max_together or share_mod.of(self.x.e) != null) return false; // the store keeps a pass alone
+         for (ss) |s| if (!canBatch(s)) return false;
+         var opened: usize = 0;
+@@ -262,6 +293,7 @@ fn allocLambdaOn() bool {
+         return prefillStep(of(ptr), s);
+     }
+     pub fn prefillStep(self: anytype, s: *lanes.Stream) !bool {
++        if (@hasField(@TypeOf(self.*), "pending_keeps_n")) try self.flushKeeps();
+         const going: ?usize = if (self.lanes.getPtr(s)) |l| l.fill else null;
+         const from = if (going == null) try self.opening(s) else null;
+         if (going == null) try self.images(s, from);
+@@ -291,6 +323,7 @@ fn allocLambdaOn() bool {
+ 
+     fn cancelPrefillFn(ptr: *anyopaque, s: *lanes.Stream) !void {
+         const self = of(ptr);
++        try self.flushKeeps();
+         const l = self.lanes.getPtr(s) orelse return;
+         const at = l.fill orelse return;
+         if (at <= s.cached or s.reuse.hook == null) return;
+@@ -470,6 +503,7 @@ fn allocLambdaOn() bool {
+     /// The first token drawn again among `mask`'s allowed tokens (prefill drew it unmasked); a fresh handle to it.
+     fn firstMaskedFn(ptr: *anyopaque, s: *lanes.Stream, position: u64, mask: []const u32) anyerror!u64 {
+         const self = of(ptr);
++        try self.flushKeeps();
+         if (position != s.prompt_len) return error.PositionMismatch;
+         const l = self.lanes.getPtr(s) orelse return error.UnknownStream;
+         const bits = try self.putBits(0, 1, mask);
+@@ -566,6 +600,23 @@ fn allocLambdaOn() bool {
+ 
+     fn keepFn(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) anyerror!void {
+         const self = of(ptr);
++        if (linkBatchOn() and self.x.e.share.world > 1 and self.x.e.drafter != null and windows.len > 0 and windows.len <= engine.max_shared) {
++            try self.flushKeeps();
++            var nk: usize = 0;
++            for (windows, paths) |w, path| {
++                if (path.len == 0) return error.EmptyPath;
++                for (path, 0..) |r, i| if (r != i) return error.TreesNotBuilt;
++                const l = self.lanes.getPtr(w.stream) orelse return error.UnknownStream;
++                if (l.pending_rows != null) {
++                    self.pending_keeps[nk] = .{ l.slot, @intCast(path.len) };
++                    nk += 1;
++                    l.pending_rows = null;
++                }
++            }
++            self.pending_keeps_n = nk;
++            return;
++        }
++        try self.flushKeeps();
+         for (windows, paths) |w, path| {
+             if (path.len == 0) return error.EmptyPath;
+             for (path, 0..) |r, i| if (r != i) return error.TreesNotBuilt;
+@@ -599,20 +650,54 @@ fn allocLambdaOn() bool {
+         if (requests.len > dflash.MAX_S) return error.TooManyStreams;
+         var reqs: [dflash.MAX_S]dflash.Req = undefined;
+         var held: [dflash.MAX_S]*Lane = undefined;
+-        for (requests, 0..) |r, i| {
+-            const l = try self.bind(r.stream, if (r.rows) |rows| rows.len else null);
+-            if (r.position != self.x.e.pos() + 1) return error.PositionMismatch;
+-            if (r.lanes != null) return error.TreesNotBuilt;
+-            var n: usize = 0;
+-            const anchor = if (r.rows) |rows| a: {
+-                for (rows, 0..) |row, j| if (row != j) return error.TreesNotBuilt;
+-                n = rows.len;
+-                break :a r.follow[rows.len - 1];
+-            } else self.value(r.first orelse return error.NoFirstToken);
+-            reqs[i] = .{ .slot = l.slot, .pos = 0, .n = n, .anchor = anchor, .propose = r.depth > 0, .out = &l.held, .probs = &l.chances };
+-            held[i] = l;
++        var can_fuse = self.pending_keeps_n > 0;
++        if (can_fuse) {
++            for (requests) |r| {
++                const l = self.lanes.getPtr(r.stream) orelse return error.UnknownStream;
++                if (l.pending_rows != null) {
++                    can_fuse = false;
++                    break;
++                }
++            }
++        }
++        if (can_fuse) {
++            for (requests, 0..) |r, i| {
++                const l = self.lanes.getPtr(r.stream) orelse return error.UnknownStream;
++                try self.x.bind(l.slot);
++                const eff_pos = self.x.e.pos() + self.pendingKeepFor(l.slot);
++                if (r.position != eff_pos + 1) return error.PositionMismatch;
++                if (r.lanes != null) return error.TreesNotBuilt;
++                var n: usize = 0;
++                const anchor = if (r.rows) |rows| a: {
++                    for (rows, 0..) |row, j| if (row != j) return error.TreesNotBuilt;
++                    n = rows.len;
++                    break :a r.follow[rows.len - 1];
++                } else self.value(r.first orelse return error.NoFirstToken);
++                reqs[i] = .{ .slot = l.slot, .pos = 0, .n = n, .anchor = anchor, .propose = r.depth > 0, .out = &l.held, .probs = &l.chances };
++                held[i] = l;
++            }
++            const nk = self.pending_keeps_n;
++            var tmp: [engine.max_shared][2]u32 = undefined;
++            @memcpy(tmp[0..nk], self.pending_keeps[0..nk]);
++            self.pending_keeps_n = 0;
++            try self.x.keepAndBlock(tmp[0..nk], reqs[0..requests.len]);
++        } else {
++            try self.flushKeeps();
++            for (requests, 0..) |r, i| {
++                const l = try self.bind(r.stream, if (r.rows) |rows| rows.len else null);
++                if (r.position != self.x.e.pos() + 1) return error.PositionMismatch;
++                if (r.lanes != null) return error.TreesNotBuilt;
++                var n: usize = 0;
++                const anchor = if (r.rows) |rows| a: {
++                    for (rows, 0..) |row, j| if (row != j) return error.TreesNotBuilt;
++                    n = rows.len;
++                    break :a r.follow[rows.len - 1];
++                } else self.value(r.first orelse return error.NoFirstToken);
++                reqs[i] = .{ .slot = l.slot, .pos = 0, .n = n, .anchor = anchor, .propose = r.depth > 0, .out = &l.held, .probs = &l.chances };
++                held[i] = l;
++            }
++            try self.x.block(reqs[0..requests.len]);
+         }
+-        try self.x.block(reqs[0..requests.len]);
+         const tp2_mul1 = self.x.e.share.world == 2 and self.x.e.w.quantPath() == .mul1 and self.x.e.w.hasExl3Dense();
+         const use_lambda = (self.x.e.share.world == 1 or tp2_mul1) and allocLambdaOn() and std.c.getenv("TF_GLM_DRAFT_CONFIDENCE") == null;
+         const cut = if (use_lambda) 0.0 else try dflash.confidenceFor(self.x.e.share.world);
+@@ -649,6 +734,7 @@ fn allocLambdaOn() bool {
+     /// The stream left the rounds: its sequence is freed, or its pages given back, on every rank (slot 0 stays).
+     fn releaseFn(ptr: *anyopaque, s: *lanes.Stream) void {
+         const self = of(ptr);
++        self.flushKeeps() catch |err| std.log.err("flushing keeps before release: {s}", .{@errorName(err)});
+         const kv = self.lanes.fetchRemove(s) orelse return;
+         self.x.e.gpa.free(kv.value.marks);
+         self.x.release(kv.value.slot) catch |err| std.log.err("releasing slot {d}: {s}", .{ kv.value.slot, @errorName(err) });
+diff --git a/zig/src/families/glm/cuda_native.zig b/zig/src/families/glm/cuda_native.zig
+index ec2bf16..4704b78 100644
+--- a/zig/src/families/glm/cuda_native.zig
++++ b/zig/src/families/glm/cuda_native.zig
+@@ -337,6 +337,7 @@ fn finishRank(a: OpenArgs) !Loaded {
+     errdefer if (own.group.multi) |m| m.deinit(m.ctx);
+     own.e.installGroup(&own.group);
+     own.link = try follow.Link.init(gpa, ctx.d, &own.group.lib, own.group.comm, own.e.stream, try linkCapacity(cap, o.vision));
++    own.link.attachRoce(own.group.fast, p.rank, p.world);
+     errdefer own.link.deinit();
+     try @import("cuda_prompt_logprobs.zig").prepare(own.e);
+     own.e.snap_setup = .{ .ptr = own, .run = readySnapshots };
+diff --git a/zig/src/families/glm/dflash.zig b/zig/src/families/glm/dflash.zig
+index b7ba338..83406f4 100644
+--- a/zig/src/families/glm/dflash.zig
++++ b/zig/src/families/glm/dflash.zig
+@@ -192,6 +192,7 @@ pub const Drafter = struct {
+     hbuf: ?cuda.HostBuffer = null, // zero-copy mapped host buffer for decode block tables + TP=1/TP=2 outputs
+     hdev: u64 = 0,
+     graphs: [MAX_S][CH]?cuda.graph.Exec = @splat(@splat(null)), // per-(S, nch) CUDA graph cache for block.pass
++    ingest_graphs: [BLOCK]?cuda.graph.Exec = @splat(null), // per-N (1..BLOCK) CUDA graph cache for C=1 decode ingest
+     graphs_on: bool = true,
+     // host tables
+     h_ids: [MAX_M]i32 = undefined,
+@@ -210,6 +211,10 @@ pub const Drafter = struct {
+             ex.deinit();
+             slot_g.* = null;
+         };
++        for (&dr.ingest_graphs) |*ig| if (ig.*) |*ex| {
++            ex.deinit();
++            ig.* = null;
++        };
+         if (dr.hbuf) |*hb| hb.free();
+         for (dr.slots.items) |*s| if (s.ring) |*r| r.free();
+         dr.slots.deinit(dr.gpa);
+@@ -294,9 +299,49 @@ pub const Drafter = struct {
+             }
+             row += r.n;
+         }
+-        try block.upload(dr, e, dr.cpos, std.mem.sliceAsBytes(dr.h_cpos[0..N]));
+-        try block.upload(dr, e, dr.crings, std.mem.sliceAsBytes(dr.h_crings[0..N]));
+-        try block.ingestPassAt(dr, e, cin_ptr, N);
++        const is_decode_taps = (cin_ptr == dr.cin) or (cin_ptr >= dr.taps_step and cin_ptr < dr.taps_step + STEP_ROWS * TAP_ROW);
++        var cpos_ptr = dr.cpos;
++        var crings_ptr = dr.crings;
++        if (is_decode_taps and N <= STEP_ROWS and dr.hbuf != null) {
++            const hb = dr.hbuf.?;
++            const mo = mappedLayout(dr.world);
++            @memcpy(hb.bytes[mo.cpos_dec..][0 .. N * 8], std.mem.sliceAsBytes(dr.h_cpos[0..N]));
++            @memcpy(hb.bytes[mo.crings_dec..][0 .. N * 8], std.mem.sliceAsBytes(dr.h_crings[0..N]));
++            cpos_ptr = dr.hdev + mo.cpos_dec;
++            crings_ptr = dr.hdev + mo.crings_dec;
++        } else {
++            try block.upload(dr, e, dr.cpos, std.mem.sliceAsBytes(dr.h_cpos[0..N]));
++            try block.upload(dr, e, dr.crings, std.mem.sliceAsBytes(dr.h_crings[0..N]));
++        }
++        const can_igraph = dr.graphs_on and dr.hbuf != null and runs.len == 1 and cin_ptr == dr.taps_step and N >= 1 and N <= BLOCK;
++        if (can_igraph) {
++            if (dr.ingest_graphs[N - 1]) |exec| {
++                try exec.launchOn(e.stream);
++                return;
++            }
++            try e.stream.synchronize();
++            try cuda.graph.beginCapture(e.stream, .thread_local);
++            block.ingestPassAtPtrs(dr, e, cin_ptr, cpos_ptr, crings_ptr, N) catch |err| {
++                if (cuda.graph.endCapture(e.stream)) |g| {
++                    var gg = g;
++                    gg.deinit();
++                } else |_| {}
++                return err;
++            };
++            var g = try cuda.graph.endCapture(e.stream);
++            defer g.deinit();
++            if (g.instantiate()) |exec| {
++                try exec.upload(e.stream);
++                dr.ingest_graphs[N - 1] = exec;
++                try exec.launchOn(e.stream);
++                return;
++            } else |err| {
++                if (err == error.GraphNotPermitted) {
++                    dr.graphs_on = false;
++                } else return err;
++            }
++        }
++        try block.ingestPassAtPtrs(dr, e, cin_ptr, cpos_ptr, crings_ptr, N);
+     }
+ 
+     /// Maximal-coupling proposal distribution for `slot_idx`'s `idx`-th drafted token (0..BLOCK-2) validated against (pos, anchor).
+@@ -473,13 +518,15 @@ pub const Drafter = struct {
+         }
+     }
+ 
+-    pub fn mappedLayout(world: usize) struct { ids: usize, bpos: usize, rings: usize, starts: usize, froms: usize, gtk: usize, gtk128: usize, g: usize, gpack: usize, total: usize } {
++    pub fn mappedLayout(world: usize) struct { ids: usize, bpos: usize, rings: usize, starts: usize, froms: usize, cpos_dec: usize, crings_dec: usize, gtk: usize, gtk128: usize, g: usize, gpack: usize, total: usize } {
+         const ids: usize = 0;
+         const bpos = std.mem.alignForward(usize, ids + MAX_M * 4, 64);
+         const rings = std.mem.alignForward(usize, bpos + MAX_M * 4, 64);
+         const starts = std.mem.alignForward(usize, rings + MAX_S * 8, 64);
+         const froms = std.mem.alignForward(usize, starts + MAX_S * 8, 64);
+-        const gtk = std.mem.alignForward(usize, froms + MAX_S * 8, 256);
++        const cpos_dec = std.mem.alignForward(usize, froms + MAX_S * 8, 64);
++        const crings_dec = std.mem.alignForward(usize, cpos_dec + STEP_ROWS * 8, 64);
++        const gtk = std.mem.alignForward(usize, crings_dec + STEP_ROWS * 8, 256);
+         const gtk_b = @import("dflash_candidates.zig").Layout.init(world, MAX_M, CW).device * 4;
+         const gtk128 = std.mem.alignForward(usize, gtk + gtk_b, 256);
+         const gtk128_b = MAX_S * RERANK_POS * RERANK_CW * 4;
+@@ -487,7 +534,7 @@ pub const Drafter = struct {
+         const gpack = std.mem.alignForward(usize, g + MAX_M * RANK * 4, 256);
+         const gpack_b: usize = if (world == 2) 2 * (MAX_M * CW + MAX_S * RERANK_POS * RERANK_CW) * 4 else 0;
+         const total = std.mem.alignForward(usize, gpack + gpack_b, 256);
+-        return .{ .ids = ids, .bpos = bpos, .rings = rings, .starts = starts, .froms = froms, .gtk = gtk, .gtk128 = gtk128, .g = g, .gpack = gpack, .total = total };
++        return .{ .ids = ids, .bpos = bpos, .rings = rings, .starts = starts, .froms = froms, .cpos_dec = cpos_dec, .crings_dec = crings_dec, .gtk = gtk, .gtk128 = gtk128, .g = g, .gpack = gpack, .total = total };
+     }
+ };
+ 
+diff --git a/zig/src/families/glm/dflash_block.zig b/zig/src/families/glm/dflash_block.zig
+index 2c68acc..9a0055b 100644
+--- a/zig/src/families/glm/dflash_block.zig
++++ b/zig/src/families/glm/dflash_block.zig
+@@ -73,8 +73,8 @@ fn gather(e: anytype, buf: u64, bytes: usize) !void {
+     try e.lib.check(e.lib.api.ncclAllGather(buf + e.share.rank * bytes, buf, bytes, .u8, e.comm, e.stream.handle), "ncclAllGather");
+ }
+ 
+-/// `N` context rows (at `cin_ptr`, with cpos/crings uploaded) through fc, hidden norm and each layer's k, v into the rings.
+-pub fn ingestPassAt(dr: *Drafter, e: anytype, cin_ptr: u64, N: usize) !void {
++/// `N` context rows (at `cin_ptr`, with cpos/crings at `cpos_ptr`/`crings_ptr`) through fc, hidden norm and each layer's k, v into the rings.
++pub fn ingestPassAtPtrs(dr: *Drafter, e: anytype, cin_ptr: u64, cpos_ptr: u64, crings_ptr: u64, N: usize) !void {
+     try lin(dr, e, cin_ptr, dr.fc, dr.c1, N, false);
+     try glue.rmsnorm(set(e), e.stream, dr.c1, D, dr.hnorm, dr.ctx, D, dr.gs, df.EPS, N, D);
+     for (dr.layers, 0..) |l, li| {
+@@ -82,8 +82,8 @@ pub fn ingestPassAt(dr: *Drafter, e: anytype, cin_ptr: u64, N: usize) !void {
+         var a: cuda.Args = .{};
+         a.add(dr.ckv);
+         a.add(l.kn);
+-        a.add(dr.cpos);
+-        a.add(dr.crings);
++        a.add(cpos_ptr);
++        a.add(crings_ptr);
+         a.add(@as(i32, @intCast(li)));
+         a.add(df.EPS);
+         a.add(df.THETA);
+@@ -91,6 +91,10 @@ pub fn ingestPassAt(dr: *Drafter, e: anytype, cin_ptr: u64, N: usize) !void {
+     }
+ }
+ 
++pub fn ingestPassAt(dr: *Drafter, e: anytype, cin_ptr: u64, N: usize) !void {
++    return ingestPassAtPtrs(dr, e, cin_ptr, dr.cpos, dr.crings, N);
++}
++
+ pub fn ingestPass(dr: *Drafter, e: anytype, N: usize) !void {
+     return ingestPassAt(dr, e, dr.cin, N);
+ }

@@ -1,0 +1,538 @@
+diff --git a/zig/kernels/cuda/glm_dflash.cu b/zig/kernels/cuda/glm_dflash.cu
+index 0ef31e1..efec8d4 100644
+--- a/zig/kernels/cuda/glm_dflash.cu
++++ b/zig/kernels/cuda/glm_dflash.cu
+@@ -391,6 +391,18 @@ extern "C" __global__ void df_sumn(const float* __restrict__ g, __nv_bfloat16* _
+     }
+ }
+ 
++// The Q4 split down's bf16 partials g[world][R][D] summed in fp32 in rank order into bf16 out[R][D] (grid (R, D / 1024)).
++extern "C" __global__ void df_sumn_bf16(const __nv_bfloat16* __restrict__ g, __nv_bfloat16* __restrict__ out, int R, int world) {
++    glm_pdl::enter();
++    const long long r = blockIdx.x;
++    for (int c = blockIdx.y * 1024 + threadIdx.x; c < (blockIdx.y + 1) * 1024; c += blockDim.x) {
++        const long long i = r * D + c;
++        float s = bf(g[i]);
++        for (int k = 1; k < world; ++k) s += bf(g[(long long)k * R * D + i]);
++        out[i] = tobf(s);
++    }
++}
++
+ // A rank's 16 largest logits a head row as global ids and fp32 values: per-chunk part, then merge; ties keep low id.
+ namespace {
+ constexpr int CHUNK_COLS = 4096;
+diff --git a/zig/kernels/cuda/roce_gather.cu b/zig/kernels/cuda/roce_gather.cu
+index 302041f..7c2d2c8 100644
+--- a/zig/kernels/cuda/roce_gather.cu
++++ b/zig/kernels/cuda/roce_gather.cu
+@@ -87,8 +87,9 @@ extern "C" __global__ void __launch_bounds__(512) roce_gather(
+     __syncthreads();
+     if (ld_relaxed_gpu(counters + K_POISON) == 0u) {  // 4. every shard in rank order: this one from in, each peer's from its slot
+         uint4* own_out = out + (long long)rank * packs;
++        const bool copy_own = (own_out != in);
+         for (int i = at; i < packs; i += stride) {
+-            own_out[i] = in[i];
++            if (copy_own) own_out[i] = in[i];
+             for (int p = 0; p < peers; ++p) {
+                 const int r = p < rank ? p : p + 1;
+                 const uint4* theirs = reinterpret_cast<const uint4*>(recv + ((long long)slot * peers + p) * slot_bytes);
+diff --git a/zig/src/families/glm/cuda_engine.zig b/zig/src/families/glm/cuda_engine.zig
+index b861f85..3a922aa 100644
+--- a/zig/src/families/glm/cuda_engine.zig
++++ b/zig/src/families/glm/cuda_engine.zig
+@@ -517,35 +517,43 @@ pub const Engine = struct {
+         try f.run(@ptrCast(ids));
+         if (e.drafter) |dr| try dr.noteVerify(e.slot, 0, ids.len, at, true);
+         e.cur.rows_at = e.bd.fnormed;
+-        if (@import("dflash_select.zig").maxCoupleOn() and !e.structured and e.spans.len == 1 and e.cur.sampling != null and e.drafter != null and bits == 0) {
+-            const dr = e.drafter.?;
+-            var dists: [fw.window_rows]sampler.DraftDist = @splat(.{});
+-            var any_mc = false;
+-            var all_matched = true;
+-            for (0..ids.len - 1) |r| {
+-                const d = dr.draftDistFor(e.slot, @intCast(at), ids[0], r);
+-                if (d.n > 0 and d.draft_id == ids[r + 1]) {
+-                    dists[r] = d;
+-                    any_mc = true;
+-                } else {
+-                    all_matched = false;
+-                    break;
++        if (@import("dflash_select.zig").maxCoupleOn() and !e.structured and e.cur.sampling != null and e.drafter != null and bits == 0) {
++            const logits_ptr: u64 = if (e.spans.len == 1) e.bd.logits else blk: {
++                try e.smp.gatherRoce(e.stream, e.group, e.exchange(), e.spans, &.{.{ .rank = e.share.rank, .logits = e.bd.logits }}, ids.len, e.smp.stage.ptr, e.smp.full.ptr, e.share.rank == 0);
++                break :blk e.smp.full.ptr;
++            };
++            if (e.spans.len > 1 and e.share.rank != 0) {
++                @memset(out[0..ids.len], 0);
++            } else {
++                const dr = e.drafter.?;
++                var dists: [fw.window_rows]sampler.DraftDist = @splat(.{});
++                var any_mc = false;
++                var all_matched = true;
++                for (0..ids.len - 1) |r| {
++                    const d = dr.draftDistFor(e.slot, @intCast(at), ids[0], r);
++                    if (d.n > 0 and d.draft_id == ids[r + 1]) {
++                        dists[r] = d;
++                        any_mc = true;
++                    } else {
++                        all_matched = false;
++                        break;
++                    }
+                 }
+-            }
+-            // Exact bonus-row & W=1 coupling: couple row ids.len - 1 with pending draft d_{ids.len - 1}
+-            // so Layer-0 u_acc width decisions execute the identical coupled test on stopped and continued branches.
+-            if (all_matched and ids.len - 1 < dflash.BLOCK - 1) {
+-                const d_bonus = dr.draftDistFor(e.slot, @intCast(at), ids[0], ids.len - 1);
+-                if (d_bonus.n > 0) {
+-                    dists[ids.len - 1] = d_bonus;
+-                    any_mc = true;
++                // Exact bonus-row & W=1 coupling: couple row ids.len - 1 with pending draft d_{ids.len - 1}
++                // so Layer-0 u_acc width decisions execute the identical coupled test on stopped and continued branches.
++                if (all_matched and ids.len - 1 < dflash.BLOCK - 1) {
++                    const d_bonus = dr.draftDistFor(e.slot, @intCast(at), ids[0], ids.len - 1);
++                    if (d_bonus.n > 0) {
++                        dists[ids.len - 1] = d_bonus;
++                        any_mc = true;
++                    }
++                }
++                if (any_mc) {
++                    try e.smp.drawAtMc(e.stream, logits_ptr, ids.len, at + 1, sampler.rule(e.cur.sampling.?), dists[0..ids.len], out);
++                } else {
++                    try e.smp.drawAt(e.stream, logits_ptr, ids.len, at + 1, sampler.rule(e.cur.sampling.?), out);
+                 }
+-            }
+-            if (any_mc) {
+-                try e.smp.drawAtMc(e.stream, e.bd.logits, ids.len, at + 1, sampler.rule(e.cur.sampling.?), dists[0..ids.len], out);
+                 try e.checkGathers();
+-            } else {
+-                try e.draw(e.bd.logits, ids.len, at + 1, bits, out);
+             }
+         } else {
+             try e.draw(e.bd.logits, ids.len, at + 1, bits, out);
+@@ -576,10 +584,11 @@ pub const Engine = struct {
+         try f.run(@ptrCast(ids[0..rows]));
+         if (e.drafter) |dr| for (parts, segs[0..parts.len], 0..) |p, g, i| try dr.noteVerify(p.slot, g.row0, g.rows, g.st.pos, i == 0);
+         var all_greedy = !e.structured;
+-        var all_sampled = !e.structured and e.spans.len == 1 and parts.len <= 16;
++        var all_sampled = !e.structured and parts.len <= 16 and rows <= e.smp.rows;
+         for (parts) |p| {
+             const has_s = e.seqs.items[p.slot].?.sampling != null;
+             if (has_s) all_greedy = false else all_sampled = false;
++            if (p.bits != 0) all_sampled = false;
+         }
+         if (all_greedy) {
+             var all_out: [shared_rows]u32 = undefined;
+@@ -590,48 +599,60 @@ pub const Engine = struct {
+                 @memcpy(p.out, all_out[g.row0..][0..g.rows]);
+             }
+         } else if (all_sampled) {
+-            var batch: [16]sampler.Sampler.BatchPart = undefined;
+-            for (parts, segs[0..parts.len], 0..) |p, g, i| {
+-                batch[i] = .{ .row0 = g.row0, .rows = g.rows, .first = g.st.pos + 1, .rule = sampler.rule(e.seqs.items[p.slot].?.sampling.?) };
+-            }
+-            var all_out: [shared_rows]u32 = undefined;
+-            if (@import("dflash_select.zig").maxCoupleOn() and e.drafter != null) {
+-                const dr = e.drafter.?;
+-                var dists: [shared_rows]sampler.DraftDist = @splat(.{});
+-                var any_mc = false;
++            const logits_ptr: u64 = if (e.spans.len == 1) b.logits else blk: {
++                try e.smp.gatherRoce(e.stream, e.group, e.exchange(), e.spans, &.{.{ .rank = e.share.rank, .logits = b.logits }}, rows, e.smp.stage.ptr, e.smp.full.ptr, e.share.rank == 0);
++                break :blk e.smp.full.ptr;
++            };
++            if (e.spans.len > 1 and e.share.rank != 0) {
+                 for (parts, segs[0..parts.len]) |p, g| {
+-                    var all_matched = true;
+-                    for (0..p.ids.len - 1) |r| {
+-                        const d = dr.draftDistFor(p.slot, @intCast(g.st.pos), p.ids[0], r);
+-                        if (d.n > 0 and d.draft_id == p.ids[r + 1]) {
+-                            dists[g.row0 + r] = d;
+-                            any_mc = true;
+-                        } else {
+-                            all_matched = false;
+-                            break;
++                    try e.bind(p.slot);
++                    e.cur.rows_at = b.fnormed + g.row0 * e.c.hidden * 2;
++                    @memset(p.out, 0);
++                }
++            } else {
++                var batch: [16]sampler.Sampler.BatchPart = undefined;
++                for (parts, segs[0..parts.len], 0..) |p, g, i| {
++                    batch[i] = .{ .row0 = g.row0, .rows = g.rows, .first = g.st.pos + 1, .rule = sampler.rule(e.seqs.items[p.slot].?.sampling.?) };
++                }
++                var all_out: [shared_rows]u32 = undefined;
++                if (@import("dflash_select.zig").maxCoupleOn() and e.drafter != null) {
++                    const dr = e.drafter.?;
++                    var dists: [shared_rows]sampler.DraftDist = @splat(.{});
++                    var any_mc = false;
++                    for (parts, segs[0..parts.len]) |p, g| {
++                        var all_matched = true;
++                        for (0..p.ids.len - 1) |r| {
++                            const d = dr.draftDistFor(p.slot, @intCast(g.st.pos), p.ids[0], r);
++                            if (d.n > 0 and d.draft_id == p.ids[r + 1]) {
++                                dists[g.row0 + r] = d;
++                                any_mc = true;
++                            } else {
++                                all_matched = false;
++                                break;
++                            }
+                         }
+-                    }
+-                    if (all_matched and p.ids.len - 1 < dflash.BLOCK - 1) {
+-                        const d_bonus = dr.draftDistFor(p.slot, @intCast(g.st.pos), p.ids[0], p.ids.len - 1);
+-                        if (d_bonus.n > 0) {
+-                            dists[g.row0 + p.ids.len - 1] = d_bonus;
+-                            any_mc = true;
++                        if (all_matched and p.ids.len - 1 < dflash.BLOCK - 1) {
++                            const d_bonus = dr.draftDistFor(p.slot, @intCast(g.st.pos), p.ids[0], p.ids.len - 1);
++                            if (d_bonus.n > 0) {
++                                dists[g.row0 + p.ids.len - 1] = d_bonus;
++                                any_mc = true;
++                            }
+                         }
+                     }
+-                }
+-                if (any_mc) {
+-                    try e.smp.drawBatchMc(e.stream, b.logits, rows, batch[0..parts.len], dists[0..rows], all_out[0..rows]);
++                    if (any_mc) {
++                        try e.smp.drawBatchMc(e.stream, logits_ptr, rows, batch[0..parts.len], dists[0..rows], all_out[0..rows]);
++                    } else {
++                        try e.smp.drawBatch(e.stream, logits_ptr, rows, batch[0..parts.len], all_out[0..rows]);
++                    }
+                 } else {
+-                    try e.smp.drawBatch(e.stream, b.logits, rows, batch[0..parts.len], all_out[0..rows]);
++                    try e.smp.drawBatch(e.stream, logits_ptr, rows, batch[0..parts.len], all_out[0..rows]);
++                }
++                try e.checkGathers();
++                for (parts, segs[0..parts.len]) |p, g| {
++                    try e.bind(p.slot);
++                    e.cur.rows_at = b.fnormed + g.row0 * e.c.hidden * 2;
++                    @memcpy(p.out, all_out[g.row0..][0..g.rows]);
+                 }
+-            } else {
+-                try e.smp.drawBatch(e.stream, b.logits, rows, batch[0..parts.len], all_out[0..rows]);
+-            }
+-            try e.checkGathers();
+-            for (parts, segs[0..parts.len]) |p, g| {
+-                try e.bind(p.slot);
+-                e.cur.rows_at = b.fnormed + g.row0 * e.c.hidden * 2;
+-                @memcpy(p.out, all_out[g.row0..][0..g.rows]);
+             }
+         } else {
+             for (parts, segs[0..parts.len]) |p, g| {
+diff --git a/zig/src/families/glm/cuda_sampler.zig b/zig/src/families/glm/cuda_sampler.zig
+index e5f5e43..b18c8a6 100644
+--- a/zig/src/families/glm/cuda_sampler.zig
++++ b/zig/src/families/glm/cuda_sampler.zig
+@@ -307,6 +307,27 @@ pub const Sampler = struct {
+         }
+     }
+ 
++    /// Fast TP=2 RoCE all-gather into `stage`, with `place` into `full` only when `need_full` (rank 0); falls back to NCCL.
++    pub fn gatherRoce(s: *const Sampler, stream: cuda.Stream, group: ?*const cuda.tp_group.Group, exchange: Exchange, spans: []const Span, mine: []const Local, rows: usize, stage: u64, full: u64, need_full: bool) !void {
++        if (exchange == .nccl and group != null and spans.len == 2 and mine.len == 1 and spans[0].lo == 0 and spans[0].len() == spans[1].len() and spans[1].lo == spans[0].len()) {
++            const bytes = rows * spans[0].len() * 2;
++            try group.?.allGather(stream, mine[0].logits, stage, bytes);
++            if (need_full) {
++                for (spans) |span| try s.place(stream, full, stage + rows * span.lo * 2, span, rows);
++            }
++            return;
++        }
++        switch (exchange) {
++            .local => if (need_full) for (mine) |l| try s.place(stream, full, l.logits, spans[l.rank], rows),
++            .nccl => |x| {
++                try x.lib.group(Spread{ .lib = x.lib, .comm = x.comm, .stream = stream, .stage = stage, .spans = spans, .mine = mine, .rows = rows }, Spread.post);
++                if (need_full) {
++                    for (spans) |span| try s.place(stream, full, stage + rows * span.lo * 2, span, rows);
++                }
++            },
++        }
++    }
++
+     /// One rank's columns (bf16 [rows][span], packed) into their columns of `full`.
+     fn place(s: *const Sampler, stream: cuda.Stream, full: u64, src: u64, span: Span, rows: usize) !void {
+         const p: cuda.abi.Memcpy2D = .{ .src = src, .src_pitch = span.len() * 2, .dst = full + span.lo * 2, .dst_pitch = s.vocab * 2, .width = span.len() * 2, .height = rows };
+diff --git a/zig/src/families/glm/dflash.zig b/zig/src/families/glm/dflash.zig
+index a584fae..af1c739 100644
+--- a/zig/src/families/glm/dflash.zig
++++ b/zig/src/families/glm/dflash.zig
+@@ -79,6 +79,7 @@ pub const Kernels = struct {
+     attn_part: cuda.Function,
+     attn_merge: cuda.Function,
+     sumn: cuda.Function, // the split down's fp32 partials of every rank summed in rank order
++    sumn_bf16: cuda.Function, // the Q4 split down's bf16 partials of every rank summed in rank order
+     top16_part: cuda.Function,
+     top16_merge: cuda.Function,
+     top128_merge: cuda.Function,
+@@ -370,7 +371,7 @@ pub const Drafter = struct {
+         if (rank0) {
+             try e.stream.synchronize();
+             if (e.group) |g| try g.check();
+-            const m_sel = if (dr.world == 1) S * (BLOCK - 1) else M;
++            const m_sel = if (dr.world <= 2) S * (BLOCK - 1) else M;
+             const cand_len = @import("dflash_candidates.zig").Layout.init(dr.world, m_sel, CW).read;
+             if (dr.hbuf != null and dr.world == 1) {
+                 const hb = dr.hbuf.?;
+@@ -381,11 +382,16 @@ pub const Drafter = struct {
+                 @memcpy(std.mem.sliceAsBytes(dr.gh[0 .. m_sel * RANK]), hb.bytes[mo.g..][0 .. m_sel * RANK * 4]);
+             } else {
+                 try cuda.memory.download(e.d, dr.gtk, std.mem.sliceAsBytes(dr.cand[0..cand_len]));
+-                if (dr.world == 1) {
+-                    const c128_len = S * RERANK_POS * RERANK_CW;
++                if (dr.world <= 2) {
++                    const c128_len = dr.world * S * RERANK_POS * RERANK_CW;
+                     try cuda.memory.download(e.d, dr.gtk128, std.mem.sliceAsBytes(dr.cand128[0..c128_len]));
+                 }
+-                try cuda.memory.download(e.d, dr.g, std.mem.sliceAsBytes(dr.gh[0 .. m_sel * RANK]));
++                if (dr.hbuf) |hb| {
++                    const mo = mappedLayout(dr.world);
++                    @memcpy(std.mem.sliceAsBytes(dr.gh[0 .. m_sel * RANK]), hb.bytes[mo.g..][0 .. m_sel * RANK * 4]);
++                } else {
++                    try cuda.memory.download(e.d, dr.g, std.mem.sliceAsBytes(dr.gh[0 .. m_sel * RANK]));
++                }
+             }
+             for (active, 0..) |q, i| {
+                 if (q.slot < dr.slots.items.len) {
+diff --git a/zig/src/families/glm/dflash_block.zig b/zig/src/families/glm/dflash_block.zig
+index f16410d..c95d56c 100644
+--- a/zig/src/families/glm/dflash_block.zig
++++ b/zig/src/families/glm/dflash_block.zig
+@@ -165,25 +165,37 @@ pub fn pass(dr: *Drafter, e: anytype, S: usize, rank0: bool, nch: usize) !void {
+             a.add(dr.gu);
+             a.add(dr.act);
+             a.add(@as(i32, @intCast(dr.ff)));
+-            a.add(if (!dr.split and l.down == .q4) dr.gs else @as(u64, 0));
++            a.add(if (l.down == .q4) dr.gs else @as(u64, 0));
+             try go(dr.k.swiglu, .{ .x = @intCast(M), .y = @intCast((dr.ff + 1023) / 1024) }, 256, e, &a);
+         }
+-        if (dr.split) { // each rank's share of down's K as fp32 partials, gathered and summed in rank order
+-            const bytes = M * D * 4;
+-            try lin(dr, e, dr.act, l.down, dr.sums + e.share.rank * bytes, M, true);
+-            try gather(e, dr.sums, bytes);
+-            var a: cuda.Args = .{};
+-            a.add(dr.sums);
+-            a.add(dr.a);
+-            a.add(@as(i32, @intCast(M)));
+-            a.add(@as(i32, @intCast(dr.world)));
+-            try go(dr.k.sumn, .{ .x = @intCast(M), .y = D / 1024 }, 256, e, &a);
++        if (dr.split) { // each rank's share of down's K as partials, gathered and summed in rank order
++            if (l.down == .q4) {
++                const bytes = M * D * 2;
++                try linGs(dr, e, dr.act, l.down, dr.sums + e.share.rank * bytes, M, false, true);
++                try gather(e, dr.sums, bytes);
++                var a: cuda.Args = .{};
++                a.add(dr.sums);
++                a.add(dr.a);
++                a.add(@as(i32, @intCast(M)));
++                a.add(@as(i32, @intCast(dr.world)));
++                try go(dr.k.sumn_bf16, .{ .x = @intCast(M), .y = D / 1024 }, 256, e, &a);
++            } else {
++                const bytes = M * D * 4;
++                try lin(dr, e, dr.act, l.down, dr.sums + e.share.rank * bytes, M, true);
++                try gather(e, dr.sums, bytes);
++                var a: cuda.Args = .{};
++                a.add(dr.sums);
++                a.add(dr.a);
++                a.add(@as(i32, @intCast(M)));
++                a.add(@as(i32, @intCast(dr.world)));
++                try go(dr.k.sumn, .{ .x = @intCast(M), .y = D / 1024 }, 256, e, &a);
++            }
+         } else try linGs(dr, e, dr.act, l.down, dr.a, M, false, l.down == .q4);
+         try conv(dr, e, dr.a, 1, l.m_base + 2 * D * 2, dr.x, true, M, false);
+     }
+     // Every row through the drafts' 4-bit head (this rank's vocabulary), its 16 best, gathered; rank 0's projections.
+-    // On TP=1 (world==1), anchor rows (0, 8, 16, 24) are never read by dflash_select: compact non-anchor rows (7*S).
+-    const compact = dr.world == 1;
++    // On TP=1 and TP=2 (world<=2), anchor rows (0, 8, 16, 24) are never read by dflash_select: compact non-anchor rows (7*S).
++    const compact = dr.world <= 2;
+     const m_out: usize = if (compact) S * (df.BLOCK - 1) else M;
+     const src_x: u64 = if (!compact) dr.x else if (S == 1) dr.x + D * 2 else blk: {
+         const m2d: cuda.abi.Memcpy2D = .{
+@@ -222,13 +234,15 @@ pub fn pass(dr: *Drafter, e: anytype, S: usize, rank0: bool, nch: usize) !void {
+         b.add(@as(i32, @intCast(chunks)));
+         b.add(dr.gtk + (e.share.rank * nw) * 4);
+         try go(dr.k.top16_merge, .{ .x = @intCast(m_out) }, 256, e, &b);
+-        if (compact and rank0) {
++        if (compact and (dr.world > 1 or rank0)) {
++            const nw128 = S * df.RERANK_POS * df.RERANK_CW;
+             var c128: cuda.Args = .{};
+             c128.add(dr.pv);
+             c128.add(dr.pi);
+             c128.add(@as(i32, @intCast(chunks)));
+-            c128.add(dr.gtk128);
++            c128.add(dr.gtk128 + (e.share.rank * nw128) * 4);
+             try go(dr.k.top128_merge, .{ .x = @intCast(S * df.RERANK_POS) }, 512, e, &c128);
++            if (dr.world > 1) try gather(e, dr.gtk128, nw128 * 4);
+         }
+     }
+     try gather(e, dr.gtk, nw * 4);
+diff --git a/zig/src/families/glm/dflash_load.zig b/zig/src/families/glm/dflash_load.zig
+index 7150eff..c54ed40 100644
+--- a/zig/src/families/glm/dflash_load.zig
++++ b/zig/src/families/glm/dflash_load.zig
+@@ -151,7 +151,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, e: anytype, dir: []const u8, ran
+     const small: u64 = 6 * 4096 * 2 + 2 * 128 * 2 + 2 * 2 * 2 * D * 2 + 16 * 256;
+     const per: u64 = if (bits == 4) 1 else 4; // quarter-bytes a weight: 4 bits (plus scales and biases below) or bf16
+     const lin_elems: u64 = df.QKV * D + 2 * KVW * D + D * D + 2 * ff * D + 2 * KVW * D + 5 * D * D / df.LAYERS;
+-    const down_bytes: u64 = if (split) D * ff * 2 else D * ff * per / 2 + D * ff / 16;
++    const down_bytes: u64 = D * ff * per / 2 + D * ff / 16;
+     const total: u64 = df.LAYERS * (lin_elems * per / 2 + lin_elems / 16 + down_bytes + small + 32 * 256) + df.RANK * D * 2 + 2 * D * 2 + 64 * 256;
+     var wbuf = try cuda.DeviceBuffer.alloc(d, total);
+     errdefer wbuf.free();
+@@ -189,7 +189,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, e: anytype, dir: []const u8, ran
+         const down = try layerName(&nb[3], i, "mlp.down_proj.weight");
+         if (split) { // this rank's share of the MLP width: gate and up rows, down columns, at rank * ff
+             lw.gu = try l.linear(&.{ gate, up }, &.{ FF, FF }, D, .{ rank * ff, ff, 0, D });
+-            lw.down = .{ .bf16 = try l.linearB(&.{down}, &.{D}, FF, .{ 0, 0, rank * ff, ff }) };
++            lw.down = try l.linear(&.{down}, &.{D}, FF, .{ 0, 0, rank * ff, ff });
+         } else {
+             lw.gu = try l.linear(&.{ gate, up }, &.{ FF, FF }, D, null);
+             lw.down = try l.linear(&.{down}, &.{D}, FF, null);
+@@ -204,7 +204,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, e: anytype, dir: []const u8, ran
+     if (l.at > total) return error.DrafterLayout;
+     var tail: Tail = .{ .loader = &l, .head_n = head.n };
+     const candidates = @import("dflash_candidates.zig").Layout.init(world, df.MAX_M, df.CW);
+-    try @import("dflash_load_owner.zig").acquire(gpa, dr, &tail, Tail, .{ .book = df.VOCAB * df.RANK, .ctx = df.MAX_CTX, .cand = candidates.host, .cand128 = df.MAX_S * df.RERANK_POS * df.RERANK_CW, .hidden = df.MAX_M * df.RANK });
++    try @import("dflash_load_owner.zig").acquire(gpa, dr, &tail, Tail, .{ .book = df.VOCAB * df.RANK, .ctx = df.MAX_CTX, .cand = candidates.host, .cand128 = world * df.MAX_S * df.RERANK_POS * df.RERANK_CW, .hidden = df.MAX_M * df.RANK });
+     dr.log = try @import("sys").environment.read(u64, "TF_GLM_DFLASH2_LOG", dr.log);
+     if (std.c.getenv("TF_GLM_DFLASH2_PROF") != null) dr.prof = io;
+     std.log.info("dflash2: drafter from {s} (Apache-2.0), linears at {d} bits, {d:.2} GiB on the device", .{ dir, if (bits == 0) 16 else bits, @as(f64, @floatFromInt(l.at)) / (1 << 30) });
+@@ -251,7 +251,7 @@ fn carve(dr: *Drafter, d: *const cuda.Driver, head_n: usize) !void {
+         .{ "c1", C * D * 2 },                                                                    .{ "ctx", C * D * 2 },                      .{ "ckv", C * 2 * KVW * 2 },                              .{ "taps_step", df.STEP_ROWS * df.TAP_ROW },
+         .{ "taps_prefill", dr.tap_rows * df.TAP_ROW },                                           .{ "ids", M * 4 },                          .{ "bpos", M * 4 },                                       .{ "rings", df.MAX_S * 8 },
+         .{ "starts", df.MAX_S * 8 },                                                             .{ "froms", df.MAX_S * 8 },                 .{ "cpos", C * 8 },                                       .{ "crings", C * 8 },
+-        .{ "gtk", @import("dflash_candidates.zig").Layout.init(dr.world, M, df.CW).device * 4 }, .{ "gtk128", df.MAX_S * df.RERANK_POS * df.RERANK_CW * 4 }, .{ "pv", M * chunks * df.TOPK * 4 },        .{ "pi", M * chunks * df.TOPK * 4 },                      .{ "pm", M * df.QH * df.CH * 4 },
++        .{ "gtk", @import("dflash_candidates.zig").Layout.init(dr.world, M, df.CW).device * 4 }, .{ "gtk128", dr.world * df.MAX_S * df.RERANK_POS * df.RERANK_CW * 4 }, .{ "pv", M * chunks * df.TOPK * 4 },        .{ "pi", M * chunks * df.TOPK * 4 },                      .{ "pm", M * df.QH * df.CH * 4 },
+         .{ "pl", M * df.QH * df.CH * 4 },                                                        .{ "pacc", M * df.QH * df.CH * df.HD * 4 },
+     };
+     var at: u64 = 0;
+@@ -277,6 +277,8 @@ fn carve(dr: *Drafter, d: *const cuda.Driver, head_n: usize) !void {
+                 dr.gtk = dp + mo.gtk;
+                 dr.gtk128 = dp + mo.gtk128;
+                 dr.g = dp + mo.g;
++            } else {
++                dr.g = dp + mo.g;
+             }
+         } else |_| {
+             var hb_mut = hb;
+diff --git a/zig/src/families/glm/dflash_select.zig b/zig/src/families/glm/dflash_select.zig
+index d55eb1a..c9bdcf2 100644
+--- a/zig/src/families/glm/dflash_select.zig
++++ b/zig/src/families/glm/dflash_select.zig
+@@ -183,7 +183,7 @@ pub fn select(dr: *const df.Drafter, i: usize, M: usize, S: usize, q: df.Req) vo
+     var mc_post_surv: f64 = 1.0;
+     var mc_prev_s: f64 = 1.0;
+     for (1..df.BLOCK) |t| {
+-        const r = if (dr.world == 1) i * (df.BLOCK - 1) + (t - 1) else i * df.BLOCK + t;
++        const r = if (dr.world <= 2) i * (df.BLOCK - 1) + (t - 1) else i * df.BLOCK + t;
+         var c: [TOPK]Cand = undefined;
+         var n: usize = 0;
+         for (0..dr.world) |rk| {
+@@ -221,61 +221,63 @@ pub fn select(dr: *const df.Drafter, i: usize, M: usize, S: usize, q: df.Req) vo
+                 sc[m] = c[m].v;
+                 if (sc[m] > sc[best]) best = m;
+             }
+-        } else if (dr.world == 1 and t >= 2 and t <= 4 and rr_m > TOPK and dr.cand128.len >= (i * df.RERANK_POS + (t - 2) + 1) * df.RERANK_CW) {
+-            // Rank #1: rerank top-M (up to 128) chunk-top candidates already materialized by df_top16_part with pretrained
++        } else if (dr.world <= 2 and t >= 2 and t <= 4 and rr_m > TOPK and dr.cand128.len >= dr.world * S * df.RERANK_POS * df.RERANK_CW) {
++            // Rank #1: rerank top-M (up to 128 per rank) chunk-top candidates already materialized by df_top16_part with pretrained
+             // candidate_selector, keeping the top-16 by sc = v + wb * dot for Exact MC & survival (zero extra logit reads).
+             const g = dr.gh[r * RANK ..][0..RANK];
+             const P = dr.pred[prev * RANK ..][0..RANK];
+             var pg: [RANK]f32 = undefined;
+             for (&pg, P, g) |*o, p, x| o.* = bf(p) * x;
+-            const blk128 = dr.cand128[(i * df.RERANK_POS + (t - 2)) * df.RERANK_CW ..][0..df.RERANK_CW];
+             const lim = @min(rr_m, df.RERANK_M);
+             n = 0;
+             var lo_idx: usize = 0;
+             var lo_sc: f32 = std.math.inf(f32);
+-            for (0..lim) |j| {
+-                const raw_id = blk128[j];
+-                if (raw_id < 0 or raw_id >= df.VOCAB) continue;
+-                const cid: u32 = @intCast(raw_id);
+-                if (j + 1 < lim) {
+-                    const nxt_id = blk128[j + 1];
+-                    if (nxt_id >= 0 and nxt_id < df.VOCAB) {
+-                        @prefetch(dr.succ.ptr + @as(usize, @intCast(nxt_id)) * RANK, .{ .rw = .read, .locality = 1 });
++            for (0..dr.world) |rk| {
++                const blk128 = dr.cand128[(rk * S * df.RERANK_POS + i * df.RERANK_POS + (t - 2)) * df.RERANK_CW ..][0..df.RERANK_CW];
++                for (0..lim) |j| {
++                    const raw_id = blk128[j];
++                    if (raw_id < 0 or raw_id >= df.VOCAB) continue;
++                    const cid: u32 = @intCast(raw_id);
++                    if (j + 1 < lim) {
++                        const nxt_id = blk128[j + 1];
++                        if (nxt_id >= 0 and nxt_id < df.VOCAB) {
++                            @prefetch(dr.succ.ptr + @as(usize, @intCast(nxt_id)) * RANK, .{ .rw = .read, .locality = 1 });
++                        }
+                     }
+-                }
+-                const v_j: f32 = @bitCast(blk128[df.RERANK_M + j]);
+-                const Sc = dr.succ[@as(usize, cid) * RANK ..][0..RANK];
+-                var vsum: @Vector(8, f32) = @splat(0.0);
+-                var k: usize = 0;
+-                while (k < RANK) : (k += 8) {
+-                    const a: @Vector(8, f32) = pg[k..][0..8].*;
+-                    const b: @Vector(8, f32) = .{
+-                        bf(Sc[k + 0]), bf(Sc[k + 1]), bf(Sc[k + 2]), bf(Sc[k + 3]),
+-                        bf(Sc[k + 4]), bf(Sc[k + 5]), bf(Sc[k + 6]), bf(Sc[k + 7]),
+-                    };
+-                    vsum += a * b;
+-                }
+-                const dot = @reduce(.Add, vsum);
+-                const s_j = v_j + wb * dot;
+-                if (n < TOPK) {
+-                    c[n] = .{ .v = v_j, .id = cid };
+-                    sc[n] = s_j;
+-                    cb_del[n] = dot;
+-                    if (s_j < lo_sc) {
+-                        lo_sc = s_j;
+-                        lo_idx = n;
++                    const v_j: f32 = @bitCast(blk128[df.RERANK_M + j]);
++                    const Sc = dr.succ[@as(usize, cid) * RANK ..][0..RANK];
++                    var vsum: @Vector(8, f32) = @splat(0.0);
++                    var k: usize = 0;
++                    while (k < RANK) : (k += 8) {
++                        const a: @Vector(8, f32) = pg[k..][0..8].*;
++                        const b: @Vector(8, f32) = .{
++                            bf(Sc[k + 0]), bf(Sc[k + 1]), bf(Sc[k + 2]), bf(Sc[k + 3]),
++                            bf(Sc[k + 4]), bf(Sc[k + 5]), bf(Sc[k + 6]), bf(Sc[k + 7]),
++                        };
++                        vsum += a * b;
+                     }
+-                    n += 1;
+-                } else if (s_j > lo_sc or (s_j == lo_sc and cid < c[lo_idx].id)) {
+-                    c[lo_idx] = .{ .v = v_j, .id = cid };
+-                    sc[lo_idx] = s_j;
+-                    cb_del[lo_idx] = dot;
+-                    lo_idx = 0;
+-                    lo_sc = sc[0];
+-                    for (1..TOPK) |m| {
+-                        if (sc[m] < lo_sc or (sc[m] == lo_sc and c[m].id > c[lo_idx].id)) {
+-                            lo_sc = sc[m];
+-                            lo_idx = m;
++                    const dot = @reduce(.Add, vsum);
++                    const s_j = v_j + wb * dot;
++                    if (n < TOPK) {
++                        c[n] = .{ .v = v_j, .id = cid };
++                        sc[n] = s_j;
++                        cb_del[n] = dot;
++                        if (s_j < lo_sc) {
++                            lo_sc = s_j;
++                            lo_idx = n;
++                        }
++                        n += 1;
++                    } else if (s_j > lo_sc or (s_j == lo_sc and cid < c[lo_idx].id)) {
++                        c[lo_idx] = .{ .v = v_j, .id = cid };
++                        sc[lo_idx] = s_j;
++                        cb_del[lo_idx] = dot;
++                        lo_idx = 0;
++                        lo_sc = sc[0];
++                        for (1..TOPK) |m| {
++                            if (sc[m] < lo_sc or (sc[m] == lo_sc and c[m].id > c[lo_idx].id)) {
++                                lo_sc = sc[m];
++                                lo_idx = m;
++                            }
+                         }
+                     }
+                 }

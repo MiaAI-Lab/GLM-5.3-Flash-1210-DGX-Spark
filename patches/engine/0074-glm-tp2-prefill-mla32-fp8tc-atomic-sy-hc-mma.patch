@@ -1,0 +1,468 @@
+diff --git a/zig/kernels/cuda/common/mla.cuh b/zig/kernels/cuda/common/mla.cuh
+index ea4175a..4d5ae17 100644
+--- a/zig/kernels/cuda/common/mla.cuh
++++ b/zig/kernels/cuda/common/mla.cuh
+@@ -970,26 +970,29 @@ __device__ __forceinline__ int swzp_off(int row, int c) {
+   return row * 32 + ((c ^ (row & 1)) << 4);
+ }
+ 
+-// Single-pass 64-head FP8 Tensor Core MLA (QMMA.16832.F32.E4M3.E4M3, KT=32, ST=2, 512t, 71,680 B SMEM, 0 spills):
++// Single-pass FP8 Tensor Core MLA (QMMA.16832.F32.E4M3.E4M3, KT=32, ST=2, 0 spills):
+ // Uses per-head dynamic Q scale + per-tile KV scale S_tile with direct-accumulate QMMA PV (3 barriers/32-key tile)
+ // and zero-conflict ldmatrix.m8n8.x4.trans + PRMT V transpose. Eliminates all FP8->BF16 KV dequantization.
+-__device__ void chunks_64_fp8_tc_direct(const __nv_bfloat16* qa, const unsigned char* lc, const float* scales,
+-                                        const int* pos, const int* tok, const int* cnt, __nv_bfloat16* ol,
+-                                        int64_t rows, int64_t heads, int64_t w, float scale, int sparse,
+-                                        const int* pt, int64_t pstep) {
+-  constexpr int HB = 64, KT32 = 32, MT = 2, KW = LW;
++// Instantiated for (HB=64, WARPS=16, 512t) on TP=1 and (HB=32, WARPS=8, 256t) on TP=2.
++template <int HB, int WARPS>
++__device__ void chunks_fp8_tc_direct_body(const __nv_bfloat16* qa, const unsigned char* lc, const float* scales,
++                                          const int* pos, const int* tok, const int* cnt, __nv_bfloat16* ol,
++                                          int64_t rows, int64_t heads, int64_t w, float scale, int sparse,
++                                          const int* pt, int64_t pstep) {
++  constexpr int KT32 = 32, MT = 2, KW = LW;
++  constexpr int KEYS_PER_WARP = KT32 / WARPS;
+   extern __shared__ __align__(16) unsigned char smem[];
+-  unsigned char* qs8 = smem;                               // 32,768 B
++  unsigned char* qs8 = smem;                               // HB * 512 B
+   unsigned char* kv8_ring = qs8 + HB * KW;                 // 32,768 B (2 * 32 * 512)
+-  unsigned char* ps8 = kv8_ring + 2 * KT32 * KW;           // 2,048 B
+-  float* qsc = reinterpret_cast<float*>(ps8 + HB * KT32);  // 256 B
++  unsigned char* ps8 = kv8_ring + 2 * KT32 * KW;           // HB * 32 B
++  float* qsc = reinterpret_cast<float*>(ps8 + HB * KT32);  // HB * 4 B
+   float* ksc_ring = qsc + HB;                              // 256 B
+-  float* red = ksc_ring + 2 * KT32;                        // 1,024 B
+-  float* stat = red + HB * 4;                              // 1,024 B
+-  float* m_sh = stat + HB * 4;                             // 256 B
+-  float* m_next = m_sh + HB;                               // 256 B
+-  float* l_sh = m_next + HB;                               // 256 B
+-  float* alp_sh = l_sh + HB;                               // 256 B
++  float* red = ksc_ring + 2 * KT32;                        // HB * 16 B
++  float* stat = red + HB * 4;                              // HB * 16 B
++  float* m_sh = stat + HB * 4;                             // HB * 4 B
++  float* m_next = m_sh + HB;                               // HB * 4 B
++  float* l_sh = m_next + HB;                               // HB * 4 B
++  float* alp_sh = l_sh + HB;                               // HB * 4 B
+   float* s_sh = alp_sh + HB;                               // 16 B (running S_tile, 448/S_tile, S_prev/S_tile)
+ 
+   const int t = threadIdx.x, lane = t & 31, warp = t >> 5, g = lane >> 2, q = lane & 3;
+@@ -1008,7 +1011,7 @@ __device__ void chunks_64_fp8_tc_direct(const __nv_bfloat16* qa, const unsigned
+   if (n <= 0) return;
+   const int64_t tiles = (n + KT32 - 1) / KT32;
+ 
+-  for (int h = warp; h < HB; h += 16) {
++  for (int h = warp; h < HB; h += WARPS) {
+     const __nv_bfloat16* qr = qa + (r * heads + h) * KW;
+     float amax = 0.0f;
+ #pragma unroll
+@@ -1039,8 +1042,8 @@ __device__ void chunks_64_fp8_tc_direct(const __nv_bfloat16* qa, const unsigned
+     float* dst_ksc = ksc_ring + st * KT32;
+     const int64_t first = tile * KT32;
+ #pragma unroll
+-    for (int kk = 0; kk < 2; ++kk) {
+-      const int key = warp * 2 + kk;
++    for (int kk = 0; kk < KEYS_PER_WARP; ++kk) {
++      const int key = warp * KEYS_PER_WARP + kk;
+       const int64_t ki = first + key;
+       const bool ok = ki < n;
+       int64_t page = 0;
+@@ -1219,6 +1222,20 @@ __device__ void chunks_64_fp8_tc_direct(const __nv_bfloat16* qa, const unsigned
+   }
+ }
+ 
++__device__ void chunks_64_fp8_tc_direct(const __nv_bfloat16* qa, const unsigned char* lc, const float* scales,
++                                        const int* pos, const int* tok, const int* cnt, __nv_bfloat16* ol,
++                                        int64_t rows, int64_t heads, int64_t w, float scale, int sparse,
++                                        const int* pt, int64_t pstep) {
++  chunks_fp8_tc_direct_body<64, 16>(qa, lc, scales, pos, tok, cnt, ol, rows, heads, w, scale, sparse, pt, pstep);
++}
++
++__device__ void chunks_32_fp8_tc_direct(const __nv_bfloat16* qa, const unsigned char* lc, const float* scales,
++                                        const int* pos, const int* tok, const int* cnt, __nv_bfloat16* ol,
++                                        int64_t rows, int64_t heads, int64_t w, float scale, int sparse,
++                                        const int* pt, int64_t pstep) {
++  chunks_fp8_tc_direct_body<32, 8>(qa, lc, scales, pos, tok, cnt, ol, rows, heads, w, scale, sparse, pt, pstep);
++}
++
+ // Sparse / decode chunked attention: one warp per key tile...
+ }  // namespace glm_attn
+ 
+diff --git a/zig/kernels/cuda/glm_glue_attn.cuh b/zig/kernels/cuda/glm_glue_attn.cuh
+index d0fb34d..6300985 100644
+--- a/zig/kernels/cuda/glm_glue_attn.cuh
++++ b/zig/kernels/cuda/glm_glue_attn.cuh
+@@ -94,6 +94,13 @@ extern "C" __global__ void __launch_bounds__(512, 1)
+   glm_pdl::enter();
+   glm_attn::chunks_64_fp8_tc_direct(qa, lc, scales, pos, tok, cnt, ol, rows, heads, w, scale, sparse, pt, pstep);
+ }
++extern "C" __global__ void __launch_bounds__(256, 1)
++    tf_glm_chunks_32_fp8_tc_direct(const __nv_bfloat16* qa, const unsigned char* lc, const float* scales,
++                                   const int* pos, const int* tok, const int* cnt, __nv_bfloat16* ol, int64_t rows,
++                                   int64_t heads, int64_t w, float scale, int sparse, const int* pt, int64_t pstep) {
++  glm_pdl::enter();
++  glm_attn::chunks_32_fp8_tc_direct(qa, lc, scales, pos, tok, cnt, ol, rows, heads, w, scale, sparse, pt, pstep);
++}
+ 
+ // latent._merge, block (row, head), 128 threads: chunks merged in order, o / l by div.full; skips sparse count-0 rows.
+ extern "C" __global__ void __launch_bounds__(128)
+diff --git a/zig/kernels/cuda/glm_glue_hc.cuh b/zig/kernels/cuda/glm_glue_hc.cuh
+index 02ab364..2e365bc 100644
+--- a/zig/kernels/cuda/glm_glue_hc.cuh
++++ b/zig/kernels/cuda/glm_glue_hc.cuh
+@@ -540,7 +540,8 @@ __device__ __forceinline__ void hc_post_partial_r16_mma_body(
+     const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ xout,
+     const void* __restrict__ g_or_ey, int y_f32, const float* __restrict__ sy, const float* __restrict__ wts, int slots,
+     const float* __restrict__ post, const float* __restrict__ comb,
+-    const __nv_bfloat16* __restrict__ fn, float* __restrict__ part, int64_t d, int64_t rows) {
++    const __nv_bfloat16* __restrict__ fn, float* __restrict__ part, int64_t d, int64_t rows,
++    int64_t g_rs = 0, int world = 1) {
+   using glm_glue::bf;
+   using glm_glue::rbf;
+   constexpr int R = 16, KB = 1024, NB = 16, S = 4;
+@@ -597,8 +598,15 @@ __device__ __forceinline__ void hc_post_partial_r16_mma_body(
+           }
+         }
+       } else {
+-        if (y_f32) glm_glue::ld8(static_cast<const float*>(g_or_ey) + r * d + c, branch);
+-        else glm_glue::ld8(static_cast<const __nv_bfloat16*>(g_or_ey) + r * d + c, branch);
++        if (y_f32) {
++          if (world > 1) {
++            glm_glue::ranks8(static_cast<const float*>(g_or_ey), g_rs, r * d + c, world, branch);
++          } else {
++            glm_glue::ld8(static_cast<const float*>(g_or_ey) + r * d + c, branch);
++          }
++        } else {
++          glm_glue::ld8(static_cast<const __nv_bfloat16*>(g_or_ey) + r * d + c, branch);
++        }
+       }
+       float xv[S][8];
+ #pragma unroll
+@@ -715,6 +723,15 @@ extern "C" __global__ void __launch_bounds__(256, 2)
+   hc_post_partial_r16_mma_body<false>(x, xout, g, 1, nullptr, nullptr, 0, post, comb, fn, part, d, rows);
+ }
+ 
++extern "C" __global__ void __launch_bounds__(256, 2)
++    tf_glm_hc_post_partial_mma_tp(const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ xout,
++                                  const float* __restrict__ g, const float* __restrict__ post,
++                                  const float* __restrict__ comb, const __nv_bfloat16* __restrict__ fn,
++                                  float* __restrict__ part, int64_t d, int64_t rows, int64_t g_rs, int world) {
++  glm_pdl::enter();
++  hc_post_partial_r16_mma_body<false>(x, xout, g, 1, nullptr, nullptr, 0, post, comb, fn, part, d, rows, g_rs, world);
++}
++
+ extern "C" __global__ void __launch_bounds__(256, 2)
+     tf_glm_hc_post_partial_mma_bf16(const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ xout,
+                                     const __nv_bfloat16* __restrict__ g, const float* __restrict__ post,
+diff --git a/zig/kernels/cuda/glm_glue_rows.cuh b/zig/kernels/cuda/glm_glue_rows.cuh
+index 68e513f..99ec1ec 100644
+--- a/zig/kernels/cuda/glm_glue_rows.cuh
++++ b/zig/kernels/cuda/glm_glue_rows.cuh
+@@ -143,6 +143,7 @@ extern "C" __global__ void tf_glm_combine(
+ }
+ 
+ // glue._combine + shared slot read directly from sy (fp32 [rows][d]): skips tf_glm_put_slot copy, bit-identical!
++// When slots == 0, y holds Q16 int32 atomic-accumulated routed outputs [rows][d] and out = sy + y * (1/65536).
+ extern "C" __global__ void tf_glm_combine_shared(
+         const void* y, int y_f32, const float* sy, const float* wts, float* out, int64_t d, int slots) {
+   glm_pdl::enter();
+@@ -150,23 +151,38 @@ extern "C" __global__ void tf_glm_combine_shared(
+   if (c >= d) return;
+   const int64_t r = blockIdx.x;
+   float a[8] = {};
+-  for (int k = 0; k < slots - 1; ++k) {
+-    const int64_t i = (r * slots + k) * d + c;
+-    float v[8];
+-    if (y_f32)
+-      glm_glue::ld8(static_cast<const float*>(y) + i, v);
+-    else
+-      glm_glue::ld8(static_cast<const __nv_bfloat16*>(y) + i, v);
+-    const float w = wts[r * slots + k];
+-    for (int j = 0; j < 8; ++j) a[j] = __fmaf_rn(v[j], w, a[j]);
+-  }
+-  {
+-    float v[8];
+-    glm_glue::ld8(sy + r * d + c, v);
+-    const float w = wts[r * slots + (slots - 1)];
+-    for (int j = 0; j < 8; ++j) {
+-      const float sv = y_f32 ? v[j] : rbf(v[j]);
+-      a[j] = __fmaf_rn(sv, w, a[j]);
++  if (slots == 0) {
++    if (sy != nullptr) glm_glue::ld8(sy + r * d + c, a);
++    const int4 a0 = *reinterpret_cast<const int4*>(static_cast<const int*>(y) + r * d + c);
++    const int4 a1 = *reinterpret_cast<const int4*>(static_cast<const int*>(y) + r * d + c + 4);
++    constexpr float INV_SCALE = 1.0f / 65536.0f;
++    a[0] += static_cast<float>(a0.x) * INV_SCALE;
++    a[1] += static_cast<float>(a0.y) * INV_SCALE;
++    a[2] += static_cast<float>(a0.z) * INV_SCALE;
++    a[3] += static_cast<float>(a0.w) * INV_SCALE;
++    a[4] += static_cast<float>(a1.x) * INV_SCALE;
++    a[5] += static_cast<float>(a1.y) * INV_SCALE;
++    a[6] += static_cast<float>(a1.z) * INV_SCALE;
++    a[7] += static_cast<float>(a1.w) * INV_SCALE;
++  } else {
++    for (int k = 0; k < slots - 1; ++k) {
++      const int64_t i = (r * slots + k) * d + c;
++      float v[8];
++      if (y_f32)
++        glm_glue::ld8(static_cast<const float*>(y) + i, v);
++      else
++        glm_glue::ld8(static_cast<const __nv_bfloat16*>(y) + i, v);
++      const float w = wts[r * slots + k];
++      for (int j = 0; j < 8; ++j) a[j] = __fmaf_rn(v[j], w, a[j]);
++    }
++    {
++      float v[8];
++      glm_glue::ld8(sy + r * d + c, v);
++      const float w = wts[r * slots + (slots - 1)];
++      for (int j = 0; j < 8; ++j) {
++        const float sv = y_f32 ? v[j] : rbf(v[j]);
++        a[j] = __fmaf_rn(sv, w, a[j]);
++      }
+     }
+   }
+   float* o = out + r * d + c;
+diff --git a/zig/src/families/glm/cuda_forward.zig b/zig/src/families/glm/cuda_forward.zig
+index fc0fe50..7559a31 100644
+--- a/zig/src/families/glm/cuda_forward.zig
++++ b/zig/src/families/glm/cuda_forward.zig
+@@ -376,6 +376,10 @@ pub fn exl3AtomicSyOn() bool {
+         return f.ffnOut(r, l, rows, out, true);
+     }
+ 
++    fn usePiecedAtomicSy(l: weights.Layer, rows: usize, prefill: bool) bool {
++        return prefill and rows >= 128 and l.ffn == .moe and moe.canAtomicSy(l.ffn.moe) and exl3AtomicSyOn();
++    }
++
+     fn ffnOut(f: *const Forward, r: Rank, l: weights.Layer, rows: usize, out: ?u64, wide: bool) !void {
+         const stamp = prof_mod.span(f.prof, f.stream, .ffn);
+         defer stamp.end();
+@@ -387,6 +391,10 @@ pub fn exl3AtomicSyOn() bool {
+                 if (out) |o| try mlp.fillOut(f.mlpKernels(), f.stream, m, b.dense, 0, rows, b.prefill, o, wide);
+             },
+             .moe => |m| {
++                if (out == null and usePiecedAtomicSy(l, rows, b.prefill)) {
++                    try moe.bodyAtomicSy(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, rows, true);
++                    return;
++                }
+                 try moe.body(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, rows, b.prefill);
+                 if (out) |o| try moe.fill(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, 0, rows, b.prefill, o);
+             },
+@@ -404,7 +412,7 @@ pub fn exl3AtomicSyOn() bool {
+     pub const Site = enum { mixer, ffn };
+ 
+     /// forward.out_proj's fill of rows lo..hi at a site of layer `l` into `out` (this rank's rows of a piece).
+-    pub fn fillRows(f: *const Forward, r: Rank, l: weights.Layer, site: Site, lo: usize, hi: usize, out: u64) !void {
++    pub fn fillRows(f: *const Forward, r: Rank, l: weights.Layer, site: Site, lo: usize, hi: usize, total_rows: usize, out: u64) !void {
+         const stamp = prof_mod.span(f.prof, f.stream, .output_projection);
+         defer stamp.end();
+         const c = &r.w.config;
+@@ -416,7 +424,10 @@ pub fn exl3AtomicSyOn() bool {
+             },
+             .ffn => switch (l.ffn) {
+                 .dense => |m| try mlp.fill(f.mlpKernels(), f.stream, m, b.dense, lo, hi, b.prefill, out),
+-                .moe => |m| try moe.fill(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, lo, hi, b.prefill, out),
++                .moe => |m| if (usePiecedAtomicSy(l, total_rows, b.prefill))
++                    try moe.fillAtomic(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, lo, hi, out)
++                else
++                    try moe.fill(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, lo, hi, b.prefill, out),
+             },
+         }
+     }
+@@ -461,12 +472,26 @@ pub fn exl3AtomicSyOn() bool {
+         try glue.hcPre(f.set(), f.stream, b.x + lo * S * D * 2, hc.fn_w, hc.base, hc.scale, norm, b.normed + lo * D * 2, b.xs + lo * (D / 64) * 4, b.post + lo * S * 4, b.comb + lo * S * S * 4, b.hcpart, c.eps, c.hc_eps, c.sinkhorn, hi - lo, D, S);
+     }
+ 
++    /// Fused hc_post + hc_pre of rows lo..hi from partials `g` [world][hi - lo][D].
++    fn postPreRows(f: *const Forward, r: Rank, g: u64, hc: weights.Hc, norm: glue.Norm, lo: usize, hi: usize) !void {
++        const c = &r.w.config;
++        const b = r.b;
++        const S: usize = c.hc;
++        const D: usize = c.hidden;
++        try glue.hcPostPreTp(f.set(), f.stream, b.x + lo * S * D * 2, g, b.post + lo * S * 4, b.comb + lo * S * S * 4, hc.fn_w, hc.base, hc.scale, norm, b.normed + lo * D * 2, b.xs + lo * (D / 64) * 4, b.post + lo * S * 4, b.comb + lo * S * S * 4, b.hcpart, c.eps, c.hc_eps, c.sinkhorn, hi - lo, D, S, r.w.share.world);
++    }
++
+     /// One piece's glue after a site: hc_post, then the next layer's hc_pre or (after the last layer) the stream mean.
+     pub fn glueRows(f: *const Forward, r: Rank, j: usize, site: Site, lo: usize, hi: usize, g: u64) !void {
+         const stamp = prof_mod.span(f.prof, f.stream, .glue);
+         defer stamp.end();
+         const c = &r.w.config;
+         const layers = r.w.layers;
++        const nr = hi - lo;
++        if (nr >= 64 and c.hidden == 4096 and c.hc == 4 and glue.hcMmaOn() and (site == .mixer or j + 1 < layers.len)) {
++            if (site == .mixer) return f.postPreRows(r, g, layers[j].ffn_hc, layers[j].post_norm, lo, hi);
++            return f.postPreRows(r, g, layers[j + 1].attn_hc, layers[j + 1].in_norm, lo, hi);
++        }
+         try f.postRows(r, lo, hi, g);
+         if (site == .mixer) return f.preRows(r, layers[j].ffn_hc, layers[j].post_norm, lo, hi);
+         if (j + 1 < layers.len) return f.preRows(r, layers[j + 1].attn_hc, layers[j + 1].in_norm, lo, hi);
+diff --git a/zig/src/families/glm/cuda_forward_pair.zig b/zig/src/families/glm/cuda_forward_pair.zig
+index 143ff18..f7b1e2e 100644
+--- a/zig/src/families/glm/cuda_forward_pair.zig
++++ b/zig/src/families/glm/cuda_forward_pair.zig
+@@ -61,11 +61,12 @@ fn exchangeGlue(f: *const Forward, p: *const Pieces, j: usize, site: Site, cut:
+     const last = site == .ffn and j + 1 == f.ranks[0].w.layers.len;
+     var g = f.*; // the glue's launches go on the side stream
+     g.stream = p.side;
++    const total_rows = if (cut.len > 0) cut[cut.len - 1][1] else 0;
+     for (cut, 0..) |piece, q| {
+         const lo = piece[0];
+         const n = piece[1] - lo;
+         const split = f.splits(n);
+-        for (f.ranks) |r| try f.fillRows(r, r.w.layers[j], site, lo, piece[1], if (split) r.b.part + lo * D * 4 else room(r, lo) + r.w.share.rank * n * D * 4);
++        for (f.ranks) |r| try f.fillRows(r, r.w.layers[j], site, lo, piece[1], total_rows, if (split) r.b.part + lo * D * 4 else room(r, lo) + r.w.share.rank * n * D * 4);
+         try p.filled[q].record(f.stream);
+         try p.side.wait(p.filled[q]);
+         try pieces.partials(f, p, lo, n, split);
+diff --git a/zig/src/families/glm/cuda_forward_pieces.zig b/zig/src/families/glm/cuda_forward_pieces.zig
+index c713c51..55a0fa5 100644
+--- a/zig/src/families/glm/cuda_forward_pieces.zig
++++ b/zig/src/families/glm/cuda_forward_pieces.zig
+@@ -74,12 +74,13 @@ pub const Pieces = struct {
+ pub fn exchangePieces(f: *const Forward, p: *const Pieces, j: usize, site: Site, cut: []const [2]usize) !void {
+     defer prof.context(f.prof, j, null, if (site == .mixer) .mixer else .ffn);
+     const D = f.ranks[0].w.config.hidden;
++    const total_rows = if (cut.len > 0) cut[cut.len - 1][1] else 0;
+     for (cut, 0..) |piece, q| {
+         prof.context(f.prof, j, q, if (site == .mixer) .mixer else .ffn);
+         const lo = piece[0];
+         const n = piece[1] - lo;
+         const split = f.splits(n);
+-        for (f.ranks) |r| try f.fillRows(r, r.w.layers[j], site, lo, piece[1], if (split) r.b.part + lo * D * 4 else room(r, lo) + r.w.share.rank * n * D * 4);
++        for (f.ranks) |r| try f.fillRows(r, r.w.layers[j], site, lo, piece[1], total_rows, if (split) r.b.part + lo * D * 4 else room(r, lo) + r.w.share.rank * n * D * 4);
+         try p.filled[q].record(f.stream);
+         var stamp = prof.span(f.prof, p.side, .wait_filled);
+         try p.side.wait(p.filled[q]);
+diff --git a/zig/src/families/glm/cuda_glue.zig b/zig/src/families/glm/cuda_glue.zig
+index 566663d..24a8ef1 100644
+--- a/zig/src/families/glm/cuda_glue.zig
++++ b/zig/src/families/glm/cuda_glue.zig
+@@ -40,6 +40,7 @@ pub const Kernels = struct {
+     hc_post_partial: cuda.Function,
+     hc_post_partial_combine: cuda.Function,
+     hc_post_partial_mma: cuda.Function,
++    hc_post_partial_mma_tp: cuda.Function,
+     hc_post_partial_mma_bf16: cuda.Function,
+     hc_post_partial_combine_mma: cuda.Function,
+     combine: cuda.Function,
+@@ -102,6 +103,7 @@ pub const Kernels = struct {
+     chunks_64_fp8_paged: cuda.Function,
+     chunks_64_fp8_paged_direct: cuda.Function,
+     chunks_64_fp8_tc_direct: cuda.Function,
++    chunks_32_fp8_tc_direct: cuda.Function,
+     merge: cuda.Function,
+     merge_batch: cuda.Function,
+     scores: cuda.Function,
+@@ -124,6 +126,7 @@ pub const Kernels = struct {
+         try k.chunks_64_fp8_paged.allowDynamicShared(chunks64_fp8_smem);
+         try k.chunks_64_fp8_paged_direct.allowDynamicShared(chunks64_fp8_smem);
+         try k.chunks_64_fp8_tc_direct.allowDynamicShared(chunks64_fp8_tc_smem);
++        try k.chunks_32_fp8_tc_direct.allowDynamicShared(chunks32_fp8_tc_smem);
+         return k;
+     }
+ };
+@@ -225,6 +228,7 @@ pub fn chunksSmemFp8Kt16(comptime hb: u32) u32 {
+ pub const chunks64_fp8_smem: u32 = (64 * 512 + 16 * 512) * 2 + 16 * 512 + (64 * 16 + 64 * 2 + 2 * 64 + 16) * 4;
+ /// 64-head FP8 Tensor Core MLA direct kernel (QMMA.16832, KT=32, ST=2, 512 threads): 71,680 B.
+ pub const chunks64_fp8_tc_smem: u32 = 64 * 512 + 2 * 32 * 512 + 64 * 32 + 4096;
++pub const chunks32_fp8_tc_smem: u32 = 32 * 512 + 2 * 32 * 512 + 32 * 32 + 2048;
+ 
+ /// K slices of the router's dot (glue.ROUTER_KS): fixed by the shape, as the sliced and the single pass differ in bits.
+ pub const router_ks = 8;
+@@ -348,6 +352,36 @@ pub fn hcPostPre(set: Set, stream: cuda.Stream, x: u64, g: u64, prev_post: u64,
+     }
+ }
+ 
++/// Fused hc_post + hc_pre for TP prefill (world>=1, S=4, D=4096): 256-row L2-hot strips; g layout is [world][rows][d] fp32.
++pub fn hcPostPreTp(set: Set, stream: cuda.Stream, x: u64, g: u64, prev_post: u64, prev_comb: u64, fn_w: u64, base: u64, scale: u64, norm: Norm, out: u64, xs: u64, post: u64, comb: u64, part: u64, eps: f32, hc_eps: f32, iters: usize, rows: usize, d: usize, s: usize, world: usize) !void {
++    if (d != 4096 or s != 4) return error.HcShape;
++    if (world <= 1) return hcPostPre(set, stream, x, g, prev_post, prev_comb, fn_w, base, scale, norm, out, xs, post, comb, part, eps, hc_eps, iters, rows, d, s);
++    const f, const w = switch (norm) {
++        .bf16 => |p| .{ set.glue.hc_finish, p },
++        .f32 => |p| .{ set.glue.hc_finish_f32w, p },
++    };
++    const g_rs = rows * d;
++    const strip: usize = if (rows > 256) 256 else rows;
++    var r0: usize = 0;
++    while (r0 < rows) : (r0 += strip) {
++        const nr = @min(strip, rows - r0);
++        const xr = x + r0 * s * d * 2;
++        const gr = g + r0 * d * 4;
++        const ppr = prev_post + r0 * s * 4;
++        const pcr = prev_comb + r0 * s * s * 4;
++        const or_ = out + r0 * d * 2;
++        const xsr = if (xs != 0) xs + r0 * (d / 64) * 4 else 0;
++        const pr = post + r0 * s * 4;
++        const cr = comb + r0 * s * s * 4;
++        var a: cuda.Args = .{};
++        inline for (.{ xr, xr, gr, ppr, pcr, fn_w, part, i64of(d), i64of(nr), i64of(g_rs), cint(world) }) |v| a.add(v);
++        try cuda_pdl.launch(set.glue.hc_post_partial_mma_tp, .{ .grid = .{ .x = 4, .y = cdiv(nr, 16) }, .block = .{ .x = 256 } }, stream, &a);
++        var b: cuda.Args = .{};
++        inline for (.{ xr, part, base, scale, w, or_, xsr, pr, cr, eps, hc_eps, @as(c_int, hc_blocks), cint(iters) }) |v| b.add(v);
++        try cuda_pdl.launch(f, .{ .grid = .{ .x = @intCast(nr) }, .block = .{ .x = 256 } }, stream, &b);
++    }
++}
++
+ /// Fused hc_post + hc_pre for TP=1 prefill with BF16 branch `g` (bit-identical: hc_post rounds g via rbf before FMA).
+ pub fn hcPostPreBf16(set: Set, stream: cuda.Stream, x: u64, g: u64, prev_post: u64, prev_comb: u64, fn_w: u64, base: u64, scale: u64, norm: Norm, out: u64, xs: u64, post: u64, comb: u64, part: u64, eps: f32, hc_eps: f32, iters: usize, rows: usize, d: usize, s: usize) !void {
+     if (d != 4096 or s != 4) return error.HcShape;
+diff --git a/zig/src/families/glm/cuda_latent.zig b/zig/src/families/glm/cuda_latent.zig
+index bf3de59..d6fa08a 100644
+--- a/zig/src/families/glm/cuda_latent.zig
++++ b/zig/src/families/glm/cuda_latent.zig
+@@ -149,7 +149,7 @@ pub fn latentWriteFormatBatch(set: glue.Set, stream: cuda.Stream, lat: u64, lat_
+ }
+ 
+ pub fn attentionDenseBatch(set: glue.Set, stream: cuda.Stream, qa: u64, p: Partials, out: u64, total_rows: usize, heads: usize, max_nch: usize, scale: f32, batch: MlaDenseBatch) !void {
+-    const use_32 = heads == 64 and total_rows * max_nch >= 14;
++    const use_32 = (heads == 64 and total_rows * max_nch >= 14) or (heads == 32 and total_rows * max_nch >= 24);
+     const hb: usize = if (use_32) heads_tile_wide else heads_tile;
+     const f = if (use_32) set.glue.chunks_32_fp8_paged_batch else set.glue.chunks_16_fp8_paged_batch;
+     var a: cuda.Args = .{};
+@@ -179,7 +179,7 @@ pub fn attention(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, t: Tab
+ }
+ 
+ pub fn useDirect64(scales: u64, t: Table, rows: usize, heads: usize) bool {
+-    return scales != 0 and t.pt != 0 and heads == 64 and rows >= 64 and mla64On();
++    return scales != 0 and t.pt != 0 and (heads == 64 or (heads == 32 and mlaFp8TcOn())) and rows >= 64 and mla64On();
+ }
+ 
+ fn chunksDirect64(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, scales: u64, t: Table, pos: u64, tokens: u64, counts: u64, out: u64, rows: usize, heads: usize, lw: usize, w: usize, scale: f32, sparse: bool) !void {
+@@ -187,7 +187,9 @@ fn chunksDirect64(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, scale
+     if (sparse and !t.logical) return error.TokenUnits;
+     var a: cuda.Args = .{};
+     inline for (.{ qa, cache, scales, pos, tokens, counts, out, @as(i64, @intCast(rows)), @as(i64, @intCast(heads)), @as(i64, @intCast(w)), scale, @as(c_int, @intFromBool(sparse)), t.pt, @as(i64, @intCast(t.ps)) }) |v| a.add(v);
+-    if (mlaFp8TcOn()) {
++    if (heads == 32) {
++        try cuda_pdl.launch(set.glue.chunks_32_fp8_tc_direct, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = 256 }, .shared = glue.chunks32_fp8_tc_smem }, stream, &a);
++    } else if (mlaFp8TcOn()) {
+         try cuda_pdl.launch(set.glue.chunks_64_fp8_tc_direct, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = 512 }, .shared = glue.chunks64_fp8_tc_smem }, stream, &a);
+     } else {
+         try cuda_pdl.launch(set.glue.chunks_64_fp8_paged_direct, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = 512 }, .shared = glue.chunks64_fp8_smem }, stream, &a);
+@@ -213,7 +215,7 @@ fn chunks(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, scales: u64,
+     const use_64 = paged8 and heads == 64 and (rows >= 16 or (rows * nch >= 24)) and mla64On();
+     // On 48-SM GB10, rows * nch in [14..23] (e.g. R=4..5 sparse decode with 4 chunks) spills chunks_16 (64 CTAs)
+     // into a partial 2nd wave; chunks_32 (32 CTAs) fits in 1 wave and saves ~0.8 ms/round.
+-    const eff_hb = if (!use_64 and paged8 and heads == 64 and hb == heads_tile and rows * nch >= 14) heads_tile_wide else hb;
++    const eff_hb = if (!use_64 and paged8 and hb == heads_tile and ((heads == 64 and rows * nch >= 14) or (heads == 32 and rows * nch >= 24))) heads_tile_wide else hb;
+     const use_sp_kt16 = !use_64 and paged8 and sparse and (eff_hb == heads_tile or eff_hb == heads_tile_wide);
+     const f = if (use_64) set.glue.chunks_64_fp8_paged else switch (eff_hb) {
+         heads_tile => if (!kv8) set.glue.chunks_16 else if (use_sp_kt16) set.glue.chunks_16_fp8_paged_sp else if (paged8) set.glue.chunks_16_fp8_paged else set.glue.chunks_16_fp8,
+diff --git a/zig/src/families/glm/cuda_moe.zig b/zig/src/families/glm/cuda_moe.zig
+index f683d5b..c4a38a0 100644
+--- a/zig/src/families/glm/cuda_moe.zig
++++ b/zig/src/families/glm/cuda_moe.zig
+@@ -130,3 +130,13 @@ pub fn fill(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_str
+     const eb: usize = if (bf16_slots) 2 else 4;
+     try glue.combineShared(k.set, stream, s.ey + lo * slots * d * eb, !bf16_slots, s.sy + lo * d * 4, s.wts + lo * slots * 4, out, n, d, slots);
+ }
++
++/// moe_block's fill of rows lo..hi when bodyAtomicSy accumulated Q16 int32 routed outputs into s.ey[rows, D].
++pub fn fillAtomic(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, lo: usize, hi: usize, out: u64) !void {
++    try fillShared(k, stream, l, s, x, x_stride, lo, hi);
++    const stamp = prof_mod.span(k.prof, stream, .shared_expert);
++    defer stamp.end();
++    const d = l.routed.dims;
++    const n = hi - lo;
++    try glue.combineShared(k.set, stream, s.ey + lo * d * 4, true, s.sy + lo * d * 4, s.wts, out, n, d, 0);
++}

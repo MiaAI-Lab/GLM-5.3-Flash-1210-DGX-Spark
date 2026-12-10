@@ -1,0 +1,307 @@
+diff --git a/zig/src/cuda/exl3.zig b/zig/src/cuda/exl3.zig
+index 036f2d6..975f26b 100644
+--- a/zig/src/cuda/exl3.zig
++++ b/zig/src/cuda/exl3.zig
+@@ -329,17 +329,28 @@ pub const Linear = struct {
+     pub fn matmulGroupStrided(l: *const Linear, s: Stream, ws: []const Weight, x: u64, x_dtype: DType, m: usize, ys: []const u64, y_dtype: DType, o_stride: usize, xh: u64, z: u64, counters: u64) !void {
+         if (!groupable(ws, m) or ys.len != ws.len) return error.Exl3Group;
+         const k = ws[0].k;
+-        var rot: RotGroupC = .{ .x = x, .suh = @splat(0), .xh = @splat(0), .x_dtype = @backingInt(x_dtype), .m = @intCast(m), .k = @intCast(k), .count = @intCast(ws.len) };
++        var shared_suh = true;
++        for (ws[1..]) |w| {
++            if (w.suh != ws[0].suh) shared_suh = false;
++        }
++        var rot: RotGroupC = .{ .x = x, .suh = @splat(0), .xh = @splat(0), .x_dtype = @backingInt(x_dtype), .m = @intCast(m), .k = @intCast(k), .count = @intCast(if (shared_suh) 1 else ws.len) };
+         var g: GroupArgsC = .{ .l = undefined, .ends = @splat(0) };
+         var zat = z;
+         var cat = counters;
+         var end: i32 = 0;
++        if (shared_suh) {
++            rot.suh[0] = ws[0].suh;
++            rot.xh[0] = xh;
++        }
+         for (ws, ys, 0..) |w, y, i| {
+             const p = planOf(w);
+             if (p.sk > 1 and z == 0) return error.Exl3Scratch;
+-            rot.suh[i] = w.suh;
+-            rot.xh[i] = xh + i * m * k * 2;
+-            g.l[i] = .{ .xh = rot.xh[i], .t = w.trellis, .stride_k = @intCast(w.stride_k), .stride_nb = @intCast(w.stride_nb), .svh = w.svh, .bias = w.bias, .y = y, .z = if (p.sk > 1) zat else 0, .counters = cat, .y_dtype = @backingInt(y_dtype), .n = @intCast(w.n), .sk = @intCast(p.sk), .m = @intCast(m), .k = @intCast(k), .o_stride = @intCast(if (o_stride > 0) o_stride else w.n) };
++            const slot_xh = if (shared_suh) xh else xh + i * m * k * 2;
++            if (!shared_suh) {
++                rot.suh[i] = w.suh;
++                rot.xh[i] = slot_xh;
++            }
++            g.l[i] = .{ .xh = slot_xh, .t = w.trellis, .stride_k = @intCast(w.stride_k), .stride_nb = @intCast(w.stride_nb), .svh = w.svh, .bias = w.bias, .y = y, .z = if (p.sk > 1) zat else 0, .counters = cat, .y_dtype = @backingInt(y_dtype), .n = @intCast(w.n), .sk = @intCast(p.sk), .m = @intCast(m), .k = @intCast(k), .o_stride = @intCast(if (o_stride > 0) o_stride else w.n) };
+             zat += zBytes(w, m);
+             cat += counterBytes(w);
+             end += @intCast(w.n / 128 * p.sk);
+@@ -361,6 +372,47 @@ pub const Linear = struct {
+         try launch_.launch(l.group[hidx + @as(usize, if (wk == 4) 0 else 1)], .{ .grid = .{ .x = @intCast(end), .y = 1, .z = 1 }, .block = .{ .x = wk * 32, .y = 1, .z = 1 }, .shared = sharedBytes(ws[0], m), .pdl = l.pdl }, s, &ga);
+     }
+ 
++    /// Single-weight FP16 rotation of `x` [m, k] into `xh` (`m * k` fp16).
++    pub fn rotIn(l: *const Linear, s: Stream, w: Weight, x: u64, x_dtype: DType, m: usize, xh: u64) !void {
++        if (m == 0 or xh == 0 or (w.k & 127) != 0) return error.Exl3Shape;
++        var r: launch_.Args = .{};
++        r.add(x);
++        r.add(w.suh);
++        r.add(xh);
++        r.add(@as(i32, @backingInt(x_dtype)));
++        r.add(@as(i32, @intCast(m)));
++        r.add(@as(i32, @intCast(w.k)));
++        try launch_.launch(l.rot_in, .{
++            .grid = .{ .x = @intCast((w.k / 128 + 3) / 4), .y = @intCast(m), .z = 1 },
++            .block = .{ .x = 128, .y = 1, .z = 1 },
++            .shared = 0,
++            .pdl = l.pdl,
++        }, s, &r);
++    }
++
++    /// Single-weight FP8 rotation of `x` [m, k] into `xh`: `x8` (`m * k` B) + aligned `xsc` (`m * 4` B).
++    pub fn rotInFp8(l: *const Linear, s: Stream, w: Weight, x: u64, x_dtype: DType, m: usize, xh: u64) !void {
++        if (m == 0 or xh == 0 or w.k > 16384 or (w.k & 127) != 0) return error.Exl3Shape;
++        const sc_off: usize = ((m * w.k + 255) / 256) * 256;
++        const threads: u32 = if (w.k > 8192) 512 else 256;
++        var r: launch_.Args = .{};
++        r.add(RotInFp8C{
++            .x = x,
++            .suh = w.suh,
++            .x8 = xh,
++            .xsc = xh + sc_off,
++            .x_dtype = @backingInt(x_dtype),
++            .m = @intCast(m),
++            .k = @intCast(w.k),
++        });
++        try launch_.launch(l.rot_in_fp8, .{
++            .grid = .{ .x = @intCast(m), .y = 1, .z = 1 },
++            .block = .{ .x = threads, .y = 1, .z = 1 },
++            .shared = 0,
++            .pdl = l.pdl,
++        }, s, &r);
++    }
++
+     /// Single-pass rotation of `x` [m, k] for 2 or 3 weights sharing `x` into contiguous `xh` slots (`m * k` fp16 each).
+     pub fn rotGroup(l: *const Linear, s: Stream, ws: []const Weight, x: u64, x_dtype: DType, m: usize, xh: u64) !void {
+         if (ws.len < 2 or ws.len > 3 or m == 0 or xh == 0) return error.Exl3Shape;
+diff --git a/zig/src/families/glm/cuda_exl3.zig b/zig/src/families/glm/cuda_exl3.zig
+index 524eb14..4511d92 100644
+--- a/zig/src/families/glm/cuda_exl3.zig
++++ b/zig/src/families/glm/cuda_exl3.zig
+@@ -259,27 +259,69 @@ pub fn linearSupported(info: MatrixInfo) bool {
+     return info.cb == .mul1 and (info.k2 == 10 or info.k2 == 12) and info.k % 128 == 0 and info.n % 128 == 0;
+ }
+ 
++pub fn linearCutSupported(info: MatrixInfo, row_lo: usize, row_hi: usize, col_lo: usize, col_hi: usize) bool {
++    return linearSupported(info) and
++        row_lo < row_hi and row_hi <= info.n and (row_lo % 128) == 0 and (row_hi % 128) == 0 and
++        col_lo < col_hi and col_hi <= info.k and (col_lo % 128) == 0 and (col_hi % 128) == 0;
++}
++
+ /// Upload an EXL3 linear `module` from `ck` directly (trellis, suh, svh) without dequantization.
+ pub fn loadLinear(L: anytype, ck: *core.Checkpoint, module: []const u8, comptime name: []const u8, args: anytype) !cuda.exl3.Weight {
+     const info = try matrixInfo(ck, module);
+-    if (!linearSupported(info)) return error.UnreadableExl3;
++    return loadLinearCut(L, ck, module, 0, info.n, 0, info.k, null, name, args);
++}
++
++/// Upload a 128-aligned slice [row_lo, row_hi) x [col_lo, col_hi) of an EXL3 linear `module` directly without dequantization.
++/// Because EXL3 Hadamard transforms operate independently on 128-element blocks along both K and N, any 128-aligned slice is exact.
++pub fn loadLinearCut(
++    L: anytype,
++    ck: *core.Checkpoint,
++    module: []const u8,
++    row_lo: usize,
++    row_hi: usize,
++    col_lo: usize,
++    col_hi: usize,
++    shared_suh: ?u64,
++    comptime name: []const u8,
++    args: anytype,
++) !cuda.exl3.Weight {
++    const info = try matrixInfo(ck, module);
++    if (!linearCutSupported(info, row_lo, row_hi, col_lo, col_hi)) return error.UnreadableExl3;
+     var buf: [256]u8 = undefined;
+     const t = try ck.get(try std.fmt.bufPrint(&buf, "{s}.trellis", .{module}));
+     const suh = try ck.get(try std.fmt.bufPrint(&buf, "{s}.suh", .{module}));
+     const svh = try ck.get(try std.fmt.bufPrint(&buf, "{s}.svh", .{module}));
+     if (suh.dtype != .f16 or suh.numel() != info.k or svh.dtype != .f16 or svh.numel() != info.n) return error.UnreadableExl3;
++    const sub_n = row_hi - row_lo;
++    const sub_k = col_hi - col_lo;
++    const tile = tileBytes(info.k2);
++    const full_row_bytes = (info.n / 16) * tile;
++    const kt0 = col_lo / 16;
++    const kt_len = sub_k / 16;
++    const nt0 = row_lo / 16;
++    const nt_len = sub_n / 16;
+     const keep_mod = @import("cuda_upload_owner.zig");
+-    const pt = try keep_mod.keep(L, try cuda.DeviceBuffer.fromHost(L.d, t.bytes), name ++ ".t", args);
+-    const psuh = try keep_mod.keep(L, try cuda.DeviceBuffer.fromHost(L.d, suh.bytes), name ++ ".suh", args);
+-    const psvh = try keep_mod.keep(L, try cuda.DeviceBuffer.fromHost(L.d, svh.bytes), name ++ ".svh", args);
+-    const st = cuda.exl3.strides(info.k, info.n, info.k2, false);
++    const pt = if (row_lo == 0 and row_hi == info.n)
++        try keep_mod.keep(L, try cuda.DeviceBuffer.fromHost(L.d, t.bytes[kt0 * full_row_bytes ..][0 .. kt_len * full_row_bytes]), name ++ ".t", args)
++    else blk: {
++        const sliced = try L.gpa.alloc(u8, kt_len * nt_len * tile);
++        defer L.gpa.free(sliced);
++        for (0..kt_len) |kr| {
++            const src_off = (kt0 + kr) * full_row_bytes + nt0 * tile;
++            @memcpy(sliced[kr * nt_len * tile ..][0 .. nt_len * tile], t.bytes[src_off..][0 .. nt_len * tile]);
++        }
++        break :blk try keep_mod.keep(L, try cuda.DeviceBuffer.fromHost(L.d, sliced), name ++ ".t", args);
++    };
++    const psuh = shared_suh orelse try keep_mod.keep(L, try cuda.DeviceBuffer.fromHost(L.d, suh.bytes[col_lo * 2 .. col_hi * 2]), name ++ ".suh", args);
++    const psvh = try keep_mod.keep(L, try cuda.DeviceBuffer.fromHost(L.d, svh.bytes[row_lo * 2 .. row_hi * 2]), name ++ ".svh", args);
++    const st = cuda.exl3.strides(sub_k, sub_n, info.k2, false);
+     return .{
+         .trellis = pt,
+         .suh = psuh,
+         .svh = psvh,
+         .bias = 0,
+-        .k = @intCast(info.k),
+-        .n = @intCast(info.n),
++        .k = @intCast(sub_k),
++        .n = @intCast(sub_n),
+         .halves = info.k2,
+         .codebook = info.cb,
+         .stride_k = st.k,
+diff --git a/zig/src/families/glm/cuda_formats.zig b/zig/src/families/glm/cuda_formats.zig
+index f48bbfa..bce1577 100644
+--- a/zig/src/families/glm/cuda_formats.zig
++++ b/zig/src/families/glm/cuda_formats.zig
+@@ -254,7 +254,7 @@ pub fn cut(L: anytype, ck: *core.Checkpoint, mods: []const []const u8, parts: []
+                 infos[j] = try exl3.matrixInfo(ck, m);
+                 const r = q.rows orelse [2]usize{ 0, infos[j].n };
+                 const c = q.cols orelse [2]usize{ 0, infos[j].k };
+-                if (r[0] != 0 or r[1] != infos[j].n or c[0] != 0 or c[1] != infos[j].k or !exl3.linearSupported(infos[j])) {
++                if (!exl3.linearCutSupported(infos[j], r[0], r[1], c[0], c[1])) {
+                     native_ok = false;
+                 }
+                 if (j == 0) k_width = c[1] - c[0] else if (k_width != c[1] - c[0]) return error.UnreadableFormat;
+@@ -262,8 +262,10 @@ pub fn cut(L: anytype, ck: *core.Checkpoint, mods: []const []const u8, parts: []
+             }
+             if (native_ok) {
+                 var ep: projection.Exl3Proj = .{ .len = @intCast(parts.len) };
+-                for (mods, 0..) |m, j| {
+-                    ep.parts[j] = try exl3.loadLinear(L, ck, m, name, args);
++                for (parts, mods, 0..) |q, m, j| {
++                    const r = q.rows orelse [2]usize{ 0, infos[j].n };
++                    const c = q.cols orelse [2]usize{ 0, infos[j].k };
++                    ep.parts[j] = try exl3.loadLinearCut(L, ck, m, r[0], r[1], c[0], c[1], null, name, args);
+                 }
+                 return .{ .exl3 = ep };
+             }
+diff --git a/zig/src/families/glm/cuda_l2pf.zig b/zig/src/families/glm/cuda_l2pf.zig
+index 31baeb9..c330c3b 100644
+--- a/zig/src/families/glm/cuda_l2pf.zig
++++ b/zig/src/families/glm/cuda_l2pf.zig
+@@ -92,7 +92,7 @@ const Sources = struct {
+         switch (w) {
+             .bf16 => |p| s.add(p),
+             .fp8g, .mxfp8 => |q| s.lane(q),
+-            .exl3 => |ex| if (ex.len > 0) s.add(ex.parts[0].trellis),
++            .exl3 => |ex| for (ex.parts[0..ex.len]) |part| s.add(part.trellis),
+         }
+     }
+ };
+diff --git a/zig/src/families/glm/cuda_proj.zig b/zig/src/families/glm/cuda_proj.zig
+index 32aaecd..d58adc4 100644
+--- a/zig/src/families/glm/cuda_proj.zig
++++ b/zig/src/families/glm/cuda_proj.zig
+@@ -71,8 +71,13 @@ pub fn matmulStrided(set: glue.Set, stream: cuda.Stream, w: Proj, x: u64, x_stri
+                 try lin.matmulGroupStrided(stream, parts, x_in, .bf16, m, ys[0..ex.len], y_dtype, o_stride, sc.xh, sc.z, sc.counters);
+                 return;
+             }
+-            if (m > 128 and ex.len > 1 and ex.len <= 3 and ex.len * m * k <= sc.xh_elems) {
+-                if (set.exl3_pfd) |pfd| {
++            if (m > 128 and ex.len > 1 and ex.len <= 3) {
++                var shared_suh = true;
++                for (parts[1..]) |pw| {
++                    if (pw.suh != parts[0].suh) shared_suh = false;
++                }
++                const xh_slots: usize = if (shared_suh) 1 else ex.len;
++                if (xh_slots * m * k <= sc.xh_elems) if (set.exl3_pfd) |pfd| {
+                     var all_pfd = true;
+                     for (parts) |pw| {
+                         if (!cuda.exl3.Pfdense.supports(pw)) all_pfd = false;
+@@ -80,25 +85,35 @@ pub fn matmulStrided(set: glue.Set, stream: cuda.Stream, w: Proj, x: u64, x_stri
+                     if (all_pfd) {
+                         const use_fp8 = k <= 16384 and cuda.exl3.pfdenseFp8TcOn();
+                         if (use_fp8) {
+-                            try lin.rotGroupFp8(stream, parts, x_in, .bf16, m, sc.xh);
++                            if (shared_suh) {
++                                try lin.rotInFp8(stream, parts[0], x_in, .bf16, m, sc.xh);
++                            } else {
++                                try lin.rotGroupFp8(stream, parts, x_in, .bf16, m, sc.xh);
++                            }
+                             var n_off: usize = 0;
+                             for (parts, 0..) |pw, j| {
+                                 const out_p = out + n_off * elem_bytes;
+-                                try pfd.matmulPreRotFp8(stream, pw, m, out_p, y_dtype, o_stride, sc.xh + j * m * k * 2, j == 0 and lin.pdl);
++                                const slot = if (shared_suh) sc.xh else sc.xh + j * m * k * 2;
++                                try pfd.matmulPreRotFp8(stream, pw, m, out_p, y_dtype, o_stride, slot, j == 0 and lin.pdl);
+                                 n_off += pw.n;
+                             }
+                         } else {
+-                            try lin.rotGroup(stream, parts, x_in, .bf16, m, sc.xh);
++                            if (shared_suh) {
++                                try lin.rotIn(stream, parts[0], x_in, .bf16, m, sc.xh);
++                            } else {
++                                try lin.rotGroup(stream, parts, x_in, .bf16, m, sc.xh);
++                            }
+                             var n_off: usize = 0;
+                             for (parts, 0..) |pw, j| {
+                                 const out_p = out + n_off * elem_bytes;
+-                                try pfd.matmulPreRot(stream, pw, m, out_p, y_dtype, o_stride, sc.xh + j * m * k * 2, j == 0 and lin.pdl);
++                                const slot = if (shared_suh) sc.xh else sc.xh + j * m * k * 2;
++                                try pfd.matmulPreRot(stream, pw, m, out_p, y_dtype, o_stride, slot, j == 0 and lin.pdl);
+                                 n_off += pw.n;
+                             }
+                         }
+                         return;
+                     }
+-                }
++                };
+             }
+             var n_off: usize = 0;
+             for (parts) |pw| {
+diff --git a/zig/src/families/glm/cuda_weights.zig b/zig/src/families/glm/cuda_weights.zig
+index 4dc43a1..a5c6506 100644
+--- a/zig/src/families/glm/cuda_weights.zig
++++ b/zig/src/families/glm/cuda_weights.zig
+@@ -259,15 +259,32 @@ const Loader = struct {
+             const ga = try L.get("layers.{d}.self_attn.g_a_proj.weight", .{i});
+             const bp = try L.get("layers.{d}.self_attn.b_proj.weight", .{i});
+             const qkv_rows = 3 * h.len() * dk;
+-            var native_exl3 = h.lo == 0 and h.hi == c.kda_heads;
++            var native_exl3 = true;
+             if (std.c.getenv("TF_GLM_EXL3_DENSE")) |v| {
+                 if (v[0] == '0') native_exl3 = false;
+             }
+             if (native_exl3) {
+                 const info = try exl3.matrixInfo(L.ck, qkv_mod);
+-                if (exl3.linearSupported(info) and info.n == qkv_rows and info.k == c.hidden) {
+-                    var ep: projection.Exl3Proj = .{ .len = 1 };
+-                    ep.parts[0] = try exl3.loadLinear(L, L.ck, qkv_mod, "layers.{d}.kda.qkv", .{i});
++                if (h.lo == 0 and h.hi == c.kda_heads) {
++                    if (exl3.linearSupported(info) and info.n == qkv_rows and info.k == c.hidden) {
++                        var ep: projection.Exl3Proj = .{ .len = 1 };
++                        ep.parts[0] = try exl3.loadLinear(L, L.ck, qkv_mod, "layers.{d}.kda.qkv", .{i});
++                        try L.whole(fa, .bf16);
++                        try L.whole(ga, .bf16);
++                        try L.rows(bp, h.lo, h.hi, c.kda_heads, .bf16);
++                        const rest = try L.put("layers.{d}.kda.rest", .{i});
++                        break :blk .{ .split = .{ .qkv = .{ .exl3 = ep }, .rest = rest } };
++                    }
++                } else if (info.n == 3 * all and info.k == c.hidden and
++                    exl3.linearCutSupported(info, hr[0], hr[1], 0, c.hidden) and
++                    exl3.linearCutSupported(info, all + hr[0], all + hr[1], 0, c.hidden) and
++                    exl3.linearCutSupported(info, 2 * all + hr[0], 2 * all + hr[1], 0, c.hidden))
++                {
++                    var ep: projection.Exl3Proj = .{ .len = 3 };
++                    ep.parts[0] = try exl3.loadLinearCut(L, L.ck, qkv_mod, hr[0], hr[1], 0, c.hidden, null, "layers.{d}.kda.q", .{i});
++                    const shared_suh = ep.parts[0].suh;
++                    ep.parts[1] = try exl3.loadLinearCut(L, L.ck, qkv_mod, all + hr[0], all + hr[1], 0, c.hidden, shared_suh, "layers.{d}.kda.k", .{i});
++                    ep.parts[2] = try exl3.loadLinearCut(L, L.ck, qkv_mod, 2 * all + hr[0], 2 * all + hr[1], 0, c.hidden, shared_suh, "layers.{d}.kda.v", .{i});
+                     try L.whole(fa, .bf16);
+                     try L.whole(ga, .bf16);
+                     try L.rows(bp, h.lo, h.hi, c.kda_heads, .bf16);

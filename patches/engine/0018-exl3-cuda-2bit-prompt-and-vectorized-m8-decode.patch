@@ -1,0 +1,659 @@
+diff --git a/zig/exl3_prompt_host.zig b/zig/exl3_prompt_host.zig
+index 7fbc51a..6f2109d 100644
+--- a/zig/exl3_prompt_host.zig
++++ b/zig/exl3_prompt_host.zig
+@@ -55,7 +55,7 @@ fn run(rows: usize, prompt: bool, shared: bool) !void {
+     d.api.cuMemcpy2DAsync_v2 = Capture.copy;
+     const s: cuda.Stream = .{ .d = &d, .handle = null };
+     var k: ex.Experts = .{ .mod = undefined, .group = function(&d, 1), .rot_in = function(&d, 2), .grouped = @splat(function(&d, 3)), .gateup = function(&d, 4), .down_combine = function(&d, 5) };
+-    if (comptime @hasField(ex.Experts, "prompt")) k.prompt = .{ .rotate = function(&d, 11), .gateup = function(&d, 12), .down = function(&d, 13), .gateup_k6 = function(&d, 14), .down_k6 = function(&d, 15) };
++    if (comptime @hasField(ex.Experts, "prompt")) k.prompt = .{ .rotate = function(&d, 11), .gateup = function(&d, 12), .down = function(&d, 13), .gateup_k6 = function(&d, 14), .down_k6 = function(&d, 15), .gateup_k4 = function(&d, 16), .down_k4 = function(&d, 17) };
+     const ek: glm.experts.Kernels = .{ .nvfp4 = undefined, .b32 = null, .router = .{ .plan_small = function(&d, 20), .plan_rank = function(&d, 21), .plan_offsets = function(&d, 22), .plan_scatter = function(&d, 23), .plan_rows = function(&d, 24), .plan_rank_rows = function(&d, 25), .plan_scatter_rows = function(&d, 26) } };
+     const w: glm.exl3.Experts = .{ .gt = 100, .ut = 200, .dt = 300, .k2 = 400, .suh_g = 500, .suh_u = 600, .svh_g = 700, .svh_u = 800, .suh_d = 900, .svh_d = 1000, .shx = shared };
+     const sc: glm.exl3.Scratch = .{ .picks = 0x100000000, .xg = 0, .xu = 0, .z = 0 };
+@@ -236,7 +236,7 @@ test "exl3 prompt: each projection group launches the kernel of its own verified
+     d.api.cuLaunchKernel = Capture.launch;
+     const s: cuda.Stream = .{ .d = &d, .handle = null };
+     var k: ex.Experts = .{ .mod = undefined, .group = function(&d, 1), .rot_in = function(&d, 2), .grouped = @splat(function(&d, 3)), .gateup = function(&d, 4), .down_combine = function(&d, 5) };
+-    k.prompt = .{ .rotate = function(&d, 11), .gateup = function(&d, 12), .down = function(&d, 13), .gateup_k6 = function(&d, 14), .down_k6 = function(&d, 15) };
++    k.prompt = .{ .rotate = function(&d, 11), .gateup = function(&d, 12), .down = function(&d, 13), .gateup_k6 = function(&d, 14), .down_k6 = function(&d, 15), .gateup_k4 = function(&d, 16), .down_k4 = function(&d, 17) };
+     const router: cuda.grouped.Router = .{ .plan_small = function(&d, 20), .plan_rank = function(&d, 21), .plan_offsets = function(&d, 22), .plan_scatter = function(&d, 23), .plan_rows = function(&d, 24), .plan_rank_rows = function(&d, 25), .plan_scatter_rows = function(&d, 26) };
+     const plan: cuda.grouped.Plan = .{ .items = 10000, .members = 20000, .counts = 30000, .rank = 40000, .hist = 50000 };
+     var l: ex.Layer = .{ .gate = 100, .up = 200, .down = 300, .gate_k2 = 400, .up_k2 = 400, .down_k2 = 400, .suh_g = 500, .suh_u = 600, .svh_g = 700, .svh_u = 800, .suh_d = 900, .svh_d = 1000, .dims = 512, .width = 256, .experts = 9, .codebook = .mcg, .limit = 10, .shared_input = true };
+diff --git a/zig/kernels/cuda/exl3_experts.cu b/zig/kernels/cuda/exl3_experts.cu
+index 4ed09fe..08b9bab 100644
+--- a/zig/kernels/cuda/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_experts.cu
+@@ -29,6 +29,32 @@ extern "C" __global__ void tf_exl3_grouped_2(tf_exl3::GroupedArgs a) {  // mul1,
+     tf_exl3::grouped_body<2, 8, 4, GROUPED_LOAD>(a, blockIdx.x, blockIdx.y, blockIdx.z);
+ }
+ 
++// Specialized mcg decode kernels for uniform 2-bit (K2=4), 3-bit (K2=6), 4-bit (K2=8): no 15-way switch, shared rotated x.
++// _m8 variants use MR=8 (half reduction SMEM -> 4+ CTAs/SM) when decode rows <= 8.
++extern "C" __global__ void __launch_bounds__(128) tf_exl3_grouped_1_k4(tf_exl3::GroupedKArgs a) {
++    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 4, 16>(a, blockIdx.x, blockIdx.y, blockIdx.z, a.xdiv);
++}
++
++extern "C" __global__ void __launch_bounds__(128) tf_exl3_grouped_1_k6(tf_exl3::GroupedKArgs a) {
++    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 6, 16>(a, blockIdx.x, blockIdx.y, blockIdx.z, a.xdiv);
++}
++
++extern "C" __global__ void __launch_bounds__(128) tf_exl3_grouped_1_k8(tf_exl3::GroupedKArgs a) {
++    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 8, 16>(a, blockIdx.x, blockIdx.y, blockIdx.z, a.xdiv);
++}
++
++extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_1_k4_m8(tf_exl3::GroupedKArgs a) {
++    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 4, 8>(a, blockIdx.x, blockIdx.y, blockIdx.z, a.xdiv);
++}
++
++extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_1_k6_m8(tf_exl3::GroupedKArgs a) {
++    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 6, 8>(a, blockIdx.x, blockIdx.y, blockIdx.z, a.xdiv);
++}
++
++extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_1_k8_m8(tf_exl3::GroupedKArgs a) {
++    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 8, 8>(a, blockIdx.x, blockIdx.y, blockIdx.z, a.xdiv);
++}
++
+ namespace tf_exl3 {
+ 
+ // Grouping in one block: distinct experts (< E) in id order, members row * 32 + slot in row order, -1 after the last.
+@@ -307,6 +333,22 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu(const hal
+     prompt_gu<8>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, smem_raw, rows_sh);
+ }
+ 
++// The same at 2 bits: gate and up both 2-bit mcg (tile_words<4>: 64-byte tiles), the arguments tf_exl3_prompt_gu's.
++extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_k4(const half* __restrict__ Xg, const half* __restrict__ Xu,
++        const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
++        const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
++        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip) {
++
++    const int item = blockIdx.y;
++    if (item >= counts[0]) return;
++    const int e = items[3 * item];
++    if (e == skip) return;
++
++    __shared__ __align__(16) unsigned char smem_raw[tsmem_bytes<4>()];
++    __shared__ int rows_sh[TPM];
++    prompt_gu<4>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, smem_raw, rows_sh);
++}
++
+ // The same at 3 bits: gate and up both 3-bit mcg (tile_words<6>: 96-byte tiles), the arguments tf_exl3_prompt_gu's.
+ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_k6(const half* __restrict__ Xg, const half* __restrict__ Xu,
+         const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
+@@ -371,6 +413,17 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down(const h
+     prompt_down<8>(Xd, Td, svh_d, y, K, D, smem_raw, rows_sh, cb, e, cnt, warp, lane);
+ }
+ 
++// The same at 2 bits (2-bit mcg down), the arguments tf_exl3_prompt_down's.
++extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_k4(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
++        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
++        float* __restrict__ y, int K, int D, int skip) {
++
++    __shared__ __align__(16) unsigned char smem_raw[tsmem_bytes<4>()];
++    __shared__ int rows_sh[TPM];
++    TF_EXL3_PROMPT_DOWN_HEAD()
++    prompt_down<4>(Xd, Td, svh_d, y, K, D, smem_raw, rows_sh, cb, e, cnt, warp, lane);
++}
++
+ // The same at 3 bits (3-bit mcg down), the arguments tf_exl3_prompt_down's.
+ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_k6(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
+         const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
+diff --git a/zig/kernels/cuda/exl3_grouped.cuh b/zig/kernels/cuda/exl3_grouped.cuh
+index 930700d..300a99e 100644
+--- a/zig/kernels/cuda/exl3_grouped.cuh
++++ b/zig/kernels/cuda/exl3_grouped.cuh
+@@ -23,16 +23,99 @@ struct GroupedArgs {
+     int k, n, p, sk, maxm, slots, nexp_max, mats, ns, standard, skip;
+ };
+ 
++// Flat struct (no inheritance padding) for specialized kernels with shared-input row divisor `xdiv` at offset 124.
++struct GroupedKArgs {
++    const half* x0;
++    const half* x1;
++    const long long* tp0;
++    const long long* tp1;
++    const int* k2_0;
++    const int* k2_1;
++    const int* uids;
++    const int* ucount;
++    const int* members;
++    float* z;
++    int k, n, p, sk, maxm, slots, nexp_max, mats, ns, standard, skip, xdiv;
++};
++
+ // How a warp reads its k tiles: main's loop, or a tile ahead (sm_120 up); SKIP and STALE are the contract's faults.
+ enum Load : int { PLAIN = 0, AHEAD = 1, SKIP = 2, STALE = 3 };
+ 
+ // One warp's k tiles [kt0, kt0 + nkt) of an expert matrix into acc: per-lane loads and the shared decode (same bits).
+-template <int CB, int K2, int NT, int LOAD>
++// For K2==4 (2-bit) and K2==6 (3-bit) with NT==8, use cooperative vectorized global loads (uint4 / 3x uint2) through a
++// tiny per-warp shared buffer: 16x / 5.3x fewer LSU ops, coalesced 128B bursts, and 10-12 fewer prefetch registers.
++template <int CB, int K2, int NT, int LOAD, bool MR8 = false, bool VEC = false>
+ __device__ __forceinline__ void warp_tiles(const uint32_t* T, int ntiles, int kt0, int nkt, int nt0, const half* x0,
+-                                           const half* x1, bool ok0, bool ok1, int lane, float (&acc)[NT][2][4]) {
++                                           const half* x1, bool ok0, bool ok1, int lane, float (&acc)[NT][2][4],
++                                           uint32_t* wsh = nullptr) {
+     constexpr int TW = tile_words<K2>(), LW = lane_words<K2>();
+     const size_t kstride = (size_t)ntiles * TW;
+     const uint32_t* tb = T + (size_t)kt0 * kstride + (size_t)nt0 * TW;
++    if constexpr (VEC && LOAD == AHEAD && NT == 8 && (K2 == 4 || K2 == 6)) {
++        if constexpr (K2 == 4) {
++            // 8 tiles * 16 u32 = 128 u32 = 32 uint4 (one 16B coalesced load per lane)
++            uint4 nx4 = make_uint4(0u, 0u, 0u, 0u);
++            if (nkt > 0) nx4 = tf_common::ld_nc(reinterpret_cast<const uint4*>(tb) + lane);
++            for (int i = 0; i < nkt; ++i) {
++                reinterpret_cast<uint4*>(wsh)[lane] = nx4;
++                if (i + 1 < nkt) nx4 = tf_common::ld_nc(reinterpret_cast<const uint4*>(tb + (size_t)(i + 1) * kstride) + lane);
++                __syncwarp();
++                const int k = (kt0 + i) * 16;
++                const uint32_t a[4] = {ok0 ? *reinterpret_cast<const uint32_t*>(x0 + k) : 0u,
++                                       (!MR8 && ok1) ? *reinterpret_cast<const uint32_t*>(x1 + k) : 0u,
++                                       ok0 ? *reinterpret_cast<const uint32_t*>(x0 + k + 8) : 0u,
++                                       (!MR8 && ok1) ? *reinterpret_cast<const uint32_t*>(x1 + k + 8) : 0u};
++#pragma unroll
++                for (int j = 0; j < NT; ++j) {
++                    uint32_t w[LW];
++                    load_lane_words<K2>(wsh + j * TW, lane, w);
++                    uint32_t b0[2], b1[2];
++                    decode_lane<K2, CB>(w, lane, b0, b1);
++                    mma16816(acc[j][0], a, b0);
++                    mma16816(acc[j][1], a, b1);
++                }
++                __syncwarp();
++            }
++        } else {
++            // K2 == 6: 8 tiles * 24 u32 = 192 u32 = 96 uint2 (three 8B coalesced loads per lane)
++            uint2 nx2[3] = {make_uint2(0u, 0u), make_uint2(0u, 0u), make_uint2(0u, 0u)};
++            if (nkt > 0) {
++                const uint2* p0 = reinterpret_cast<const uint2*>(tb);
++                nx2[0] = tf_common::ld_nc2(p0 + lane);
++                nx2[1] = tf_common::ld_nc2(p0 + 32 + lane);
++                nx2[2] = tf_common::ld_nc2(p0 + 64 + lane);
++            }
++            for (int i = 0; i < nkt; ++i) {
++                uint2* dst = reinterpret_cast<uint2*>(wsh);
++                dst[lane] = nx2[0];
++                dst[32 + lane] = nx2[1];
++                dst[64 + lane] = nx2[2];
++                if (i + 1 < nkt) {
++                    const uint2* pn = reinterpret_cast<const uint2*>(tb + (size_t)(i + 1) * kstride);
++                    nx2[0] = tf_common::ld_nc2(pn + lane);
++                    nx2[1] = tf_common::ld_nc2(pn + 32 + lane);
++                    nx2[2] = tf_common::ld_nc2(pn + 64 + lane);
++                }
++                __syncwarp();
++                const int k = (kt0 + i) * 16;
++                const uint32_t a[4] = {ok0 ? *reinterpret_cast<const uint32_t*>(x0 + k) : 0u,
++                                       (!MR8 && ok1) ? *reinterpret_cast<const uint32_t*>(x1 + k) : 0u,
++                                       ok0 ? *reinterpret_cast<const uint32_t*>(x0 + k + 8) : 0u,
++                                       (!MR8 && ok1) ? *reinterpret_cast<const uint32_t*>(x1 + k + 8) : 0u};
++#pragma unroll
++                for (int j = 0; j < NT; ++j) {
++                    uint32_t w[LW];
++                    load_lane_words<K2>(wsh + j * TW, lane, w);
++                    uint32_t b0[2], b1[2];
++                    decode_lane<K2, CB>(w, lane, b0, b1);
++                    mma16816(acc[j][0], a, b0);
++                    mma16816(acc[j][1], a, b1);
++                }
++                __syncwarp();
++            }
++        }
++        return;
++    }
+     uint32_t nx[NT][LW];  // the next tile's words, in flight while this one decodes
+     if (LOAD != PLAIN && nkt > 0)
+ #pragma unroll
+@@ -56,9 +139,9 @@ __device__ __forceinline__ void warp_tiles(const uint32_t* T, int ntiles, int kt
+         }
+         const int k = (kt0 + i) * 16;
+         const uint32_t a[4] = {ok0 ? *reinterpret_cast<const uint32_t*>(x0 + k) : 0u,
+-                               ok1 ? *reinterpret_cast<const uint32_t*>(x1 + k) : 0u,
++                               (!MR8 && ok1) ? *reinterpret_cast<const uint32_t*>(x1 + k) : 0u,
+                                ok0 ? *reinterpret_cast<const uint32_t*>(x0 + k + 8) : 0u,
+-                               ok1 ? *reinterpret_cast<const uint32_t*>(x1 + k + 8) : 0u};
++                               (!MR8 && ok1) ? *reinterpret_cast<const uint32_t*>(x1 + k + 8) : 0u};
+ #pragma unroll
+         for (int j = 0; j < NT; ++j) {
+             uint32_t b0[2], b1[2];
+@@ -69,9 +152,10 @@ __device__ __forceinline__ void warp_tiles(const uint32_t* T, int ntiles, int kt
+     }
+ }
+ 
+-// Program (expert u, n block, split, member tile): 16 members times W_q over the split's K range, summed in warp order.
+-template <int CB, int NT, int W, int LOAD>
+-__device__ __forceinline__ void grouped_body(const GroupedArgs a, int u, int nblock, int zz) {
++// Program (expert u, n block, split, member tile): MR members (16, or 8 for decode <=8 rows) times W_q over K, summed in warp order.
++// FIXED_K2: 0 for runtime dispatch from k2_0/k2_1; >0 for compile-time specialized width (fewer regs, higher occupancy).
++template <int CB, int NT, int W, int LOAD, int FIXED_K2 = 0, int MR = 16, typename ArgsT = GroupedArgs>
++__device__ __forceinline__ void grouped_body(const ArgsT a, int u, int nblock, int zz, int xdiv_arg = 1) {
+     if (u >= a.ucount[0]) return;
+     const int MT = (a.maxm + 15) / 16;
+     const int mtile = zz % MT;
+@@ -81,13 +165,13 @@ __device__ __forceinline__ void grouped_body(const GroupedArgs a, int u, int nbl
+     const int e = a.standard ? a.uids[3 * u] : a.uids[u];
+     if (a.standard && e == a.skip) return;
+     const uint32_t* T = reinterpret_cast<const uint32_t*>(mat ? a.tp1[e] : a.tp0[e]);
+-    const int k2 = mat ? a.k2_1[e] : a.k2_0[e];
++    const int k2 = FIXED_K2 > 0 ? FIXED_K2 : (mat ? a.k2_1[e] : a.k2_0[e]);
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+     const int g = lane >> 2, t = lane & 3;
+     const int NTILES = a.ns > 0 ? a.ns : (a.n >> 4); // row stride of the trellis, in tiles
+ 
+-    __shared__ int rows_sh[16];
+-    if (threadIdx.x < 16) {
++    __shared__ int rows_sh[MR];
++    if (threadIdx.x < MR) {
+         const int m = mtile * 16 + threadIdx.x;
+         const int count = a.standard ? a.uids[3 * u + 2] : a.maxm;
+         const int first = a.standard ? a.uids[3 * u + 1] : u * a.maxm;
+@@ -96,9 +180,11 @@ __device__ __forceinline__ void grouped_body(const GroupedArgs a, int u, int nbl
+     }
+     __syncthreads();
+     if (rows_sh[0] < 0) return; // members come first, so this tile is empty
+-    const int r0 = rows_sh[g], r1 = rows_sh[g + 8];
+-    const half* x0 = X + (size_t)(r0 < 0 ? 0 : r0) * a.k + 2 * t;
+-    const half* x1 = X + (size_t)(r1 < 0 ? 0 : r1) * a.k + 2 * t;
++    const int xdiv = xdiv_arg > 1 ? xdiv_arg : 1;
++    const int r0 = rows_sh[g];
++    const int r1 = MR == 16 ? rows_sh[g + 8] : -1;
++    const half* x0 = X + (size_t)(r0 < 0 ? 0 : (r0 / xdiv)) * a.k + 2 * t;
++    const half* x1 = MR == 16 ? (X + (size_t)(r1 < 0 ? 0 : (r1 / xdiv)) * a.k + 2 * t) : x0;
+     const int per_warp = (a.k >> 4) / a.sk / W;
+     const int kt0 = split * (per_warp * W) + warp * per_warp;
+     const int nt0 = nblock * NT;
+@@ -111,30 +197,37 @@ __device__ __forceinline__ void grouped_body(const GroupedArgs a, int u, int nbl
+ #pragma unroll
+             for (int c = 0; c < 4; ++c) acc[i][h][c] = 0.f;
+ 
+-    __shared__ __align__(16) float red[W][16][NT * 16];
+-    switch (k2) {
++    __shared__ __align__(16) float red[W][MR][NT * 16];
++    constexpr bool USE_VEC = (LOAD == AHEAD && NT == 8 && (FIXED_K2 == 4 || FIXED_K2 == 6));
++    constexpr int WSH_WORDS = USE_VEC ? (NT * tile_words<FIXED_K2>()) : 1;
++    __shared__ __align__(16) uint32_t wsh[W][WSH_WORDS];
++    if constexpr (FIXED_K2 > 0) {
++        warp_tiles<CB, FIXED_K2, NT, LOAD, (MR == 8), USE_VEC>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0 >= 0, r1 >= 0, lane, acc, wsh[warp]);
++    } else {
++        switch (k2) {
+ #define TF_EXL3X_CASE(K2_)                                                                                   \
+     case K2_:                                                                                                \
+         warp_tiles<CB, K2_, NT, LOAD>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0 >= 0, r1 >= 0, lane, acc);          \
+         break;
+-        TF_EXL3X_CASE(2)
+-        TF_EXL3X_CASE(3)
+-        TF_EXL3X_CASE(4)
+-        TF_EXL3X_CASE(5)
+-        TF_EXL3X_CASE(6)
+-        TF_EXL3X_CASE(7)
+-        TF_EXL3X_CASE(8)
+-        TF_EXL3X_CASE(9)
+-        TF_EXL3X_CASE(10)
+-        TF_EXL3X_CASE(11)
+-        TF_EXL3X_CASE(12)
+-        TF_EXL3X_CASE(13)
+-        TF_EXL3X_CASE(14)
+-        TF_EXL3X_CASE(15)
+-        TF_EXL3X_CASE(16)
++            TF_EXL3X_CASE(2)
++            TF_EXL3X_CASE(3)
++            TF_EXL3X_CASE(4)
++            TF_EXL3X_CASE(5)
++            TF_EXL3X_CASE(6)
++            TF_EXL3X_CASE(7)
++            TF_EXL3X_CASE(8)
++            TF_EXL3X_CASE(9)
++            TF_EXL3X_CASE(10)
++            TF_EXL3X_CASE(11)
++            TF_EXL3X_CASE(12)
++            TF_EXL3X_CASE(13)
++            TF_EXL3X_CASE(14)
++            TF_EXL3X_CASE(15)
++            TF_EXL3X_CASE(16)
+ #undef TF_EXL3X_CASE
+-        default:
+-            __trap();
++            default:
++                __trap();
++        }
+     }
+ 
+ #pragma unroll
+@@ -144,11 +237,13 @@ __device__ __forceinline__ void grouped_body(const GroupedArgs a, int u, int nbl
+             const int col = i * 16 + h * 8 + 2 * t;
+             red[warp][g][col] = acc[i][h][0];
+             red[warp][g][col + 1] = acc[i][h][1];
+-            red[warp][g + 8][col] = acc[i][h][2];
+-            red[warp][g + 8][col + 1] = acc[i][h][3];
++            if constexpr (MR == 16) {
++                red[warp][g + 8][col] = acc[i][h][2];
++                red[warp][g + 8][col + 1] = acc[i][h][3];
++            }
+         }
+     __syncthreads();
+-    for (int idx = threadIdx.x; idx < 16 * NT * 16; idx += W * 32) {
++    for (int idx = threadIdx.x; idx < MR * NT * 16; idx += W * 32) {
+         const int row = idx / (NT * 16), col = idx % (NT * 16);
+         const int r = rows_sh[row];
+         if (r < 0) continue;
+diff --git a/zig/kernels/cuda/exl3_prompt.cuh b/zig/kernels/cuda/exl3_prompt.cuh
+index cbbf60d..bdc004d 100644
+--- a/zig/kernels/cuda/exl3_prompt.cuh
++++ b/zig/kernels/cuda/exl3_prompt.cuh
+@@ -4,13 +4,18 @@
+ #include "common/qmm_frag.cuh"
+ namespace tf_exl3_prompt {
+ using namespace tf_exl3;
+-// One mcg tile of K2 half-bits a value (8: 4 bits, 6: 3 bits) from shared memory into this lane's B fragments.
++// One mcg tile of K2 half-bits a value (8: 4 bits, 6: 3 bits, 4: 2 bits) from shared memory into this lane's B fragments.
+ template <int K2>
+ __device__ __forceinline__ void decode_tile_p(const uint32_t* tile, int lane, uint32_t (&b0)[2], uint32_t (&b1)[2]) {
++    constexpr int TW = tile_words<K2>();
+     uint32_t w[lane_words<K2>()];
+     int word, offset;
+     lane_start<K2>(lane, word, offset);
+-    for (int i = 0; i < lane_words<K2>(); ++i) w[i] = tile[(word + i) % tile_words<K2>()];
++#pragma unroll
++    for (int i = 0; i < lane_words<K2>(); ++i) {
++        const int idx = word + i;
++        w[i] = tile[idx >= TW ? idx - TW : idx];
++    }
+     decode_lane<K2, CB_MCG>(w, lane, b0, b1);
+ }
+ __device__ __forceinline__ void cp_async16(void* dst, const void* src, bool valid) {
+@@ -63,23 +68,62 @@ __device__ __forceinline__ void tmain(const half* __restrict__ X0, const half* _
+         for (int j = 0; j < TNB; ++j)
+ #pragma unroll
+             for (int c = 0; c < 4; ++c) acc[i][j][c] = 0.f;
+-    auto load = [&](int chunk) {
+-        half* dst = stage + (size_t)(chunk % TSTAGES) * SH;
+-        const int k0 = chunk * TBK;
+-        for (int idx = threadIdx.x; idx < XR * (TBK / 8); idx += TT) {
+-            const int m = idx / (TPM * (TBK / 8)), rem = idx % (TPM * (TBK / 8)), i = rem / (TBK / 8), j = rem % (TBK / 8);
+-            if (i >= nblocks * 16) continue;   // a 16-member block without a member: never read
++    // Hoist per-thread loop-invariant X and weight cp.async source/dest offsets out of the K-chunk loop
++    // (avoids 128x integer division r / xdiv and non-power-of-2 modulos for K2=6 inside the hot loop).
++    constexpr int X_ITERS = (XR * (TBK / 8) + TT - 1) / TT;
++    const half* x_src_base[X_ITERS];
++    size_t x_dst_off[X_ITERS];
++    bool x_valid[X_ITERS];
++    bool x_live[X_ITERS];
++#pragma unroll
++    for (int u = 0; u < X_ITERS; ++u) {
++        const int idx = threadIdx.x + u * TT;
++        const int m = idx / (TPM * (TBK / 8)), rem = idx % (TPM * (TBK / 8)), i = rem / (TBK / 8), j = rem % (TBK / 8);
++        x_live[u] = (idx < XR * (TBK / 8)) && (i < nblocks * 16);
++        if (x_live[u]) {
+             const int r = rows_sh[i];
+-            const half* src = (m ? X1 : X0) + (size_t)(r < 0 ? 0 : (r / xdiv)) * K + k0 + j * 8;
+-            cp_async16(dst + ((size_t)m * TPM + i) * TXS + j * 8, src, r >= 0);
++            x_valid[u] = r >= 0;
++            x_src_base[u] = (m ? X1 : X0) + (size_t)(r < 0 ? 0 : (xdiv > 1 ? (r / xdiv) : r)) * K + j * 8;
++            x_dst_off[u] = ((size_t)m * TPM + i) * TXS + j * 8;
++        } else {
++            x_valid[u] = false;
++            x_src_base[u] = X0;
++            x_dst_off[u] = 0;
+         }
+-        uint32_t* wdst = reinterpret_cast<uint32_t*>(dst + (size_t)XR * TXS);
+-        for (int idx = threadIdx.x; idx < 16 * TKT * PIECES; idx += TT) {   // 16-byte pieces of the tiles' words
++    }
++    constexpr int W_TOTAL = 16 * TKT * PIECES;
++    constexpr int W_ITERS = (W_TOTAL + TT - 1) / TT;
++    const uint32_t* w_src_base[W_ITERS];
++    size_t w_dst_off[W_ITERS];
++    bool w_live[W_ITERS];
++#pragma unroll
++    for (int u = 0; u < W_ITERS; ++u) {
++        const int idx = threadIdx.x + u * TT;
++        w_live[u] = idx < W_TOTAL;
++        if (w_live[u]) {
+             const int q = idx / (TKT * PIECES), kk = (idx / PIECES) % TKT, part = idx % PIECES;
+             int wm, nt;
+             ttile<MATS>(q, cb, wm, nt);
+-            const uint32_t* src = (wm ? T1 : T0) + (((size_t)chunk * TKT + kk) * NTILES + nt) * TW + part * 4;
+-            cp_async16(wdst + ((size_t)q * TKT + kk) * TW + part * 4, src, true);
++            w_src_base[u] = (wm ? T1 : T0) + ((size_t)kk * NTILES + nt) * TW + part * 4;
++            w_dst_off[u] = ((size_t)q * TKT + kk) * TW + part * 4;
++        } else {
++            w_src_base[u] = T0;
++            w_dst_off[u] = 0;
++        }
++    }
++    const size_t w_chunk_stride = (size_t)TKT * NTILES * TW;
++    auto load = [&](int chunk) {
++        half* dst = stage + (size_t)(chunk % TSTAGES) * SH;
++        const int k0 = chunk * TBK;
++#pragma unroll
++        for (int u = 0; u < X_ITERS; ++u) {
++            if (x_live[u]) cp_async16(dst + x_dst_off[u], x_src_base[u] + k0, x_valid[u]);
++        }
++        uint32_t* wdst = reinterpret_cast<uint32_t*>(dst + (size_t)XR * TXS);
++        const size_t w_off = (size_t)chunk * w_chunk_stride;
++#pragma unroll
++        for (int u = 0; u < W_ITERS; ++u) {
++            if (w_live[u]) cp_async16(wdst + w_dst_off[u], w_src_base[u] + w_off, true);
+         }
+     };
+ #pragma unroll
+diff --git a/zig/src/core/contract/exl3_prompt_records.zig b/zig/src/core/contract/exl3_prompt_records.zig
+index 495d818..3d800d8 100644
+--- a/zig/src/core/contract/exl3_prompt_records.zig
++++ b/zig/src/core/contract/exl3_prompt_records.zig
+@@ -4,6 +4,8 @@ const registry = @import("registry.zig");
+ const limits = @import("limits.zig");
+ 
+ pub const cuda = [_]registry.CudaRecord{
++    .{ .launch = .{ .name = "exl3_experts tf_exl3_prompt_gu_k4", .symbol = "tf_exl3_prompt_gu_k4", .image = "exl3_experts", .threads = 256 }, .usage = registry.none },
++    .{ .launch = .{ .name = "exl3_experts tf_exl3_prompt_down_k4", .symbol = "tf_exl3_prompt_down_k4", .image = "exl3_experts", .threads = 256 }, .usage = registry.none },
+     .{ .launch = .{ .name = "exl3_experts tf_exl3_prompt_gu_k6", .symbol = "tf_exl3_prompt_gu_k6", .image = "exl3_experts", .threads = 256 }, .usage = registry.none },
+     .{ .launch = .{ .name = "exl3_experts tf_exl3_prompt_down_k6", .symbol = "tf_exl3_prompt_down_k6", .image = "exl3_experts", .threads = 256 }, .usage = registry.none },
+ };
+diff --git a/zig/src/core/contract/measurements/pending_133.zig b/zig/src/core/contract/measurements/pending_133.zig
+index 9ed1d36..99c4687 100644
+--- a/zig/src/core/contract/measurements/pending_133.zig
++++ b/zig/src/core/contract/measurements/pending_133.zig
+@@ -28,6 +28,8 @@ pub const records = [_]Override{
+     .{ .name = "dense rows tf_dense_rows_scaled_16", .usage = .{ .{ .regs = 79, .static = 0, .bound = 256 }, .{ .regs = 79, .static = 0, .bound = 256 }, .{ .regs = 79, .static = 0, .bound = 256 }, .{ .regs = 98, .static = 0, .bound = 256 }, .{ .regs = 98, .static = 0, .bound = 256 } } },
+     .{ .name = "dense rows tf_dense_rows_scaled_32", .usage = .{ .{ .regs = 127, .static = 0, .bound = 256 }, .{ .regs = 127, .static = 0, .bound = 256 }, .{ .regs = 127, .static = 0, .bound = 256 }, .{ .regs = 180, .static = 0, .bound = 256 }, .{ .regs = 180, .static = 0, .bound = 256 } } },
+     .{ .name = "dense rows tf_dense_rows_scaled_4", .usage = .{ .{ .regs = 38, .static = 0, .bound = 256 }, .{ .regs = 38, .static = 0, .bound = 256 }, .{ .regs = 38, .static = 0, .bound = 256 }, .{ .regs = 40, .static = 0, .bound = 256 }, .{ .regs = 40, .static = 0, .bound = 256 } } },
++    .{ .name = "exl3_experts tf_exl3_prompt_down_k4", .usage = .{ .{ .regs = 128, .static = 37120, .bound = 256 }, .{ .regs = 128, .static = 37120, .bound = 256 }, .{ .regs = 128, .static = 37120, .bound = 256 }, .{ .regs = 128, .static = 37120, .bound = 256 }, .{ .regs = 128, .static = 37120, .bound = 256 } } },
++    .{ .name = "exl3_experts tf_exl3_prompt_gu_k4", .usage = .{ .{ .regs = 127, .static = 37120, .bound = 256 }, .{ .regs = 127, .static = 37120, .bound = 256 }, .{ .regs = 127, .static = 37120, .bound = 256 }, .{ .regs = 127, .static = 37120, .bound = 256 }, .{ .regs = 127, .static = 37120, .bound = 256 } } },
+     .{ .name = "exl3_experts tf_exl3_prompt_down_k6", .usage = .{ .{ .regs = 125, .static = 40192, .bound = 256 }, .{ .regs = 125, .static = 40192, .bound = 256 }, .{ .regs = 125, .static = 40192, .bound = 256 }, .{ .regs = 128, .static = 40192, .bound = 256 }, .{ .regs = 128, .static = 40192, .bound = 256 } } },
+     .{ .name = "exl3_experts tf_exl3_prompt_gu_k6", .usage = .{ .{ .regs = 125, .static = 40192, .bound = 256 }, .{ .regs = 126, .static = 40192, .bound = 256 }, .{ .regs = 126, .static = 40192, .bound = 256 }, .{ .regs = 128, .static = 40192, .bound = 256 }, .{ .regs = 128, .static = 40192, .bound = 256 } } },
+     .{ .name = "gdn_prep tf_gdn_prep_128", .usage = .{ .{ .regs = 72, .static = 0, .bound = 128 }, .{ .regs = 72, .static = 0, .bound = 128 }, .{ .regs = 72, .static = 0, .bound = 128 }, .{ .regs = 77, .static = 0, .bound = 128 }, .{ .regs = 77, .static = 0, .bound = 128 } } },
+diff --git a/zig/src/cuda/exl3_experts.zig b/zig/src/cuda/exl3_experts.zig
+index 76a2334..43afee6 100644
+--- a/zig/src/cuda/exl3_experts.zig
++++ b/zig/src/cuda/exl3_experts.zig
+@@ -112,6 +112,13 @@ pub const Experts = struct {
+     group: Function,
+     rot_in: Function,
+     grouped: [3]Function, // one per codebook
++    grouped_mcg_k4: Function = undefined, // specialized mcg 2-bit with xdiv (MR=16)
++    grouped_mcg_k6: Function = undefined, // specialized mcg 3-bit with xdiv (MR=16)
++    grouped_mcg_k8: Function = undefined, // specialized mcg 4-bit with xdiv (MR=16)
++    grouped_mcg_k4_m8: Function = undefined, // specialized mcg 2-bit with xdiv (MR=8, rows<=8)
++    grouped_mcg_k6_m8: Function = undefined, // specialized mcg 3-bit with xdiv (MR=8, rows<=8)
++    grouped_mcg_k8_m8: Function = undefined, // specialized mcg 4-bit with xdiv (MR=8, rows<=8)
++    gateup_sk_env: u32 = 0, // TF_EXL3_GATEUP_SK override (0: auto)
+     gateup: Function,
+     down_combine: Function,
+     prompt: prompt.Kernels = undefined,
+@@ -142,6 +149,16 @@ pub const Experts = struct {
+             try e.mod.function("tf_exl3_grouped_1"),
+             try e.mod.function("tf_exl3_grouped_2"),
+         };
++        e.grouped_mcg_k4 = try e.mod.function("tf_exl3_grouped_1_k4");
++        e.grouped_mcg_k6 = try e.mod.function("tf_exl3_grouped_1_k6");
++        e.grouped_mcg_k8 = try e.mod.function("tf_exl3_grouped_1_k8");
++        e.grouped_mcg_k4_m8 = try e.mod.function("tf_exl3_grouped_1_k4_m8");
++        e.grouped_mcg_k6_m8 = try e.mod.function("tf_exl3_grouped_1_k6_m8");
++        e.grouped_mcg_k8_m8 = try e.mod.function("tf_exl3_grouped_1_k8_m8");
++        if (std.c.getenv("TF_EXL3_GATEUP_SK")) |raw| {
++            const v = std.fmt.parseInt(u32, std.mem.span(raw), 10) catch 0;
++            if (v == 1 or v == 2 or v == 4) e.gateup_sk_env = v;
++        }
+         e.gateup = try e.mod.function("tf_exl3_gateup_epilogue");
+         e.down_combine = try e.mod.function("tf_exl3_down_combine");
+         return e;
+@@ -165,7 +182,11 @@ pub const Experts = struct {
+         std.debug.assert(slots >= 1 and slots <= 32);
+         std.debug.assert(l.experts >= 1 and l.experts <= 4096);
+         if (l.act_mode != 0 and l.act_mode != 1) return error.BadExperts; // SwiGLU-OAI runs through Grouped only
+-        const g_sk = try plan(d, w, true);
++        const plan_g_sk = try plan(d, w, true);
++        const g_sk: u32 = if (e.gateup_sk_env != 0 and e.gateup_sk_env <= plan_g_sk and d % (16 * e.gateup_sk_env * 4) == 0)
++            e.gateup_sk_env
++        else
++            plan_g_sk;
+         const d_sk = try plan(w, d, false);
+         const p = rows * slots;
+         const maxu = @min(p, l.experts);
+@@ -175,6 +196,22 @@ pub const Experts = struct {
+                 return @intCast(v);
+             }
+         }.f;
++        const fixedFn = struct {
++            fn f(ex: *const Experts, cb: Codebook, k2: u32, m8: bool) ?Function {
++                if (cb != .mcg) return null;
++                return switch (k2) {
++                    4 => if (m8) ex.grouped_mcg_k4_m8 else ex.grouped_mcg_k4,
++                    6 => if (m8) ex.grouped_mcg_k6_m8 else ex.grouped_mcg_k6,
++                    8 => if (m8) ex.grouped_mcg_k8_m8 else ex.grouped_mcg_k8,
++                    else => null,
++                };
++            }
++        }.f;
++        const ws = prompt.widths(l);
++        const m8 = rows <= 8;
++        const gu_fixed = fixedFn(e, l.codebook, ws.gu, m8);
++        const dn_fixed = fixedFn(e, l.codebook, ws.d, m8);
++        const shared_rot = l.shared_input and x_dtype == .bf16 and gu_fixed != null;
+ 
+         var a: launch_.Args = .{};
+         a.add(pick);
+@@ -187,23 +224,33 @@ pub const Experts = struct {
+         a.add(i32d(rows));
+         try launch_.launch(e.group, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 1024, .y = 1, .z = 1 }, .shared = @intCast(rows * slots * 4) }, s, &a);
+ 
+-        var r: launch_.Args = .{};
+-        r.add(x);
+-        r.add(i32d(x_stride));
+-        r.add(@as(i32, @backingInt(x_dtype)));
+-        r.add(pick);
+-        r.add(l.suh_g);
+-        r.add(l.suh_u);
+-        r.add(sc.xg);
+-        r.add(sc.xu);
+-        r.add(i32d(d));
+-        r.add(i32d(slots));
+-        r.add(i32d(l.experts));
+-        try launch_.launch(e.rot_in, .{ .grid = .{ .x = @intCast(p), .y = @intCast(d / 128), .z = 2 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &r);
++        if (shared_rot) {
++            var r: launch_.Args = .{};
++            r.add(x);
++            r.add(i32d(x_stride));
++            r.add(l.suh_g);
++            r.add(sc.xg);
++            r.add(i32d(d));
++            try launch_.launch(e.prompt.rotate, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(d / 128), .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &r);
++        } else {
++            var r: launch_.Args = .{};
++            r.add(x);
++            r.add(i32d(x_stride));
++            r.add(@as(i32, @backingInt(x_dtype)));
++            r.add(pick);
++            r.add(l.suh_g);
++            r.add(l.suh_u);
++            r.add(sc.xg);
++            r.add(sc.xu);
++            r.add(i32d(d));
++            r.add(i32d(slots));
++            r.add(i32d(l.experts));
++            try launch_.launch(e.rot_in, .{ .grid = .{ .x = @intCast(p), .y = @intCast(d / 128), .z = 2 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &r);
++        }
+ 
+         var g: launch_.Args = .{};
+         g.add(sc.xg);
+-        g.add(sc.xu);
++        g.add(if (shared_rot) sc.xg else sc.xu);
+         g.add(l.gate);
+         g.add(l.up);
+         g.add(l.gate_k2);
+@@ -223,7 +270,12 @@ pub const Experts = struct {
+         g.add(i32d(l.gu_stride));
+         g.add(@as(i32, 0));
+         g.add(@as(i32, -1));
+-        try launch_.launch(e.grouped[@backingInt(l.codebook)], .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(w / 128), .z = @intCast(2 * g_sk * mt) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &g);
++        if (gu_fixed) |f| {
++            g.add(i32d(if (shared_rot) slots else 1));
++            try launch_.launch(f, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(w / 128), .z = @intCast(2 * g_sk * mt) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &g);
++        } else {
++            try launch_.launch(e.grouped[@backingInt(l.codebook)], .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(w / 128), .z = @intCast(2 * g_sk * mt) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &g);
++        }
+ 
+         var ep: launch_.Args = .{};
+         ep.add(sc.z);
+@@ -262,7 +314,12 @@ pub const Experts = struct {
+         dn.add(@as(i32, 0));
+         dn.add(@as(i32, 0));
+         dn.add(@as(i32, -1));
+-        try launch_.launch(e.grouped[@backingInt(l.codebook)], .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(d / 128), .z = @intCast(d_sk * mt) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &dn);
++        if (dn_fixed) |f| {
++            dn.add(@as(i32, 1));
++            try launch_.launch(f, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(d / 128), .z = @intCast(d_sk * mt) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &dn);
++        } else {
++            try launch_.launch(e.grouped[@backingInt(l.codebook)], .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(d / 128), .z = @intCast(d_sk * mt) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &dn);
++        }
+ 
+         var cb: launch_.Args = .{};
+         cb.add(sc.z);
+diff --git a/zig/src/cuda/exl3_prompt.zig b/zig/src/cuda/exl3_prompt.zig
+index 8720cda..717a729 100644
+--- a/zig/src/cuda/exl3_prompt.zig
++++ b/zig/src/cuda/exl3_prompt.zig
+@@ -14,12 +14,12 @@ fn verified(group: u32, uniform: u32) u32 {
+     if (group == 0) return uniform;
+     return if (uniform == 0 or uniform == group) group else 0;
+ }
+-/// The verified widths of gate/up and of down (0: unverified); the prompt kernels take 6 (3 bits) and 8 (4 bits).
++/// The verified widths of gate/up and of down (0: unverified); the prompt kernels take 4 (2 bits), 6 (3 bits) and 8 (4 bits).
+ pub fn widths(l: ex.Layer) struct { gu: u32, d: u32 } {
+     return .{ .gu = verified(l.uniform_k2_gu, l.uniform_k2), .d = verified(l.uniform_k2_d, l.uniform_k2) };
+ }
+ fn built(k2: u32) bool {
+-    return k2 == 6 or k2 == 8;
++    return k2 == 4 or k2 == 6 or k2 == 8;
+ }
+ pub fn eligible(l: ex.Layer) bool {
+     const w = widths(l);
+@@ -67,6 +67,8 @@ pub const Kernels = struct {
+     down: Function, // 4-bit down
+     gateup_k6: Function, // 3-bit gate and up, gateup's arguments
+     down_k6: Function, // 3-bit down, down's arguments
++    gateup_k4: Function, // 2-bit gate and up, gateup's arguments
++    down_k4: Function, // 2-bit down, down's arguments
+     pub fn resolve(mod: Module) !Kernels {
+         return .{
+             .rotate = try mod.function("tf_exl3_prompt_rotate"),
+@@ -74,6 +76,8 @@ pub const Kernels = struct {
+             .down = try mod.function("tf_exl3_prompt_down"),
+             .gateup_k6 = try mod.function("tf_exl3_prompt_gu_k6"),
+             .down_k6 = try mod.function("tf_exl3_prompt_down_k6"),
++            .gateup_k4 = try mod.function("tf_exl3_prompt_gu_k4"),
++            .down_k4 = try mod.function("tf_exl3_prompt_down_k4"),
+         };
+     }
+     /// `skip` is the shared expert's id, equal to the routed count; its output slot stays owned by the caller.
+@@ -94,8 +98,8 @@ pub const Kernels = struct {
+             try launch.launch(e.rot_in, .{ .grid = .{ .x = @intCast(pairs), .y = @intCast(l.dims / 128), .z = 2 }, .block = .{ .x = 32 } }, s, &args);
+         }
+         const items = grouped.maxItems(pairs, count, tile);
+-        try go(if (w.gu == 6) k.gateup_k6 else k.gateup, s, .{ l.width / 128, items, 1 }, 256, .{ sc.xg, sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(if (l.shared_input) sc.slots else 1), l.limit, l.act_mode, skip_id });
+-        try go(if (w.d == 6) k.down_k6 else k.down, s, .{ l.dims / 256, items, 1 }, 256, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, y, i(l.width), i(l.dims), skip_id });
++        try go(if (w.gu == 4) k.gateup_k4 else if (w.gu == 6) k.gateup_k6 else k.gateup, s, .{ l.width / 128, items, 1 }, 256, .{ sc.xg, sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(if (l.shared_input) sc.slots else 1), l.limit, l.act_mode, skip_id });
++        try go(if (w.d == 4) k.down_k4 else if (w.d == 6) k.down_k6 else k.down, s, .{ l.dims / 256, items, 1 }, 256, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, y, i(l.width), i(l.dims), skip_id });
+     }
+ };
+ 

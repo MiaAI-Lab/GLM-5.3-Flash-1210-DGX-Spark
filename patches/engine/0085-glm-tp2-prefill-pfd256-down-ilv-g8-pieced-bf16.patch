@@ -1,0 +1,733 @@
+diff --git a/zig/kernels/cuda/exl3_block/pfdense.cuh b/zig/kernels/cuda/exl3_block/pfdense.cuh
+index 2053972..92bf630 100644
+--- a/zig/kernels/cuda/exl3_block/pfdense.cuh
++++ b/zig/kernels/cuda/exl3_block/pfdense.cuh
+@@ -848,12 +848,8 @@ __device__ __forceinline__ void pfd_fp8_body(const Args a, const float* __restri
+                 const int c = 2 * kq + (lane >> 4);
+                 ldmatrix4(af[mt], A + r * K_STEP + (c ^ ((r >> 1) & 3)) * 16);
+             }
+-            uint2 dec0, dec1;
+-            if (s + 1 < S) {
+-                const int ti0 = warp * TPW + 2 * kq;
+-                dec0 = pfd_frag_e4m3<K2>(Wnext + ti0 * TW, lword, w1_idx, w2_idx, loff);
+-                dec1 = pfd_frag_e4m3<K2>(Wnext + (ti0 + 1) * TW, lword, w1_idx, w2_idx, loff);
+-            }
++            const bool do_dec = (s + 1 < S);
++            uint2 dec0 = make_uint2(0u, 0u), dec1 = make_uint2(0u, 0u);
+ #pragma unroll
+             for (int nt = 0; nt < NT; ++nt) {
+                 const uint2 bb0 = D[((2 * kq + 0) * 8 + wn * NT + nt) * 32 + lane];
+@@ -863,8 +859,16 @@ __device__ __forceinline__ void pfd_fp8_body(const Args a, const float* __restri
+                     pfd_mma16832_e4m3(acc[mt][2 * nt + 0], af[mt], bb0.x, bb1.x);
+                     pfd_mma16832_e4m3(acc[mt][2 * nt + 1], af[mt], bb0.y, bb1.y);
+                 }
++                if (nt == 1 && do_dec) {
++                    const int ti0 = warp * TPW + 2 * kq;
++                    dec0 = pfd_frag_e4m3<K2>(Wnext + ti0 * TW, lword, w1_idx, w2_idx, loff);
++                }
++                if (nt == 3 && do_dec) {
++                    const int ti0 = warp * TPW + 2 * kq;
++                    dec1 = pfd_frag_e4m3<K2>(Wnext + (ti0 + 1) * TW, lword, w1_idx, w2_idx, loff);
++                }
+             }
+-            if (s + 1 < S) {
++            if (do_dec) {
+                 const int ti0 = warp * TPW + 2 * kq;
+                 Dnext[ti0 * 32 + lane] = dec0;
+                 Dnext[(ti0 + 1) * 32 + lane] = dec1;
+@@ -939,6 +943,245 @@ __device__ __forceinline__ void pfd_fp8_body(const Args a, const float* __restri
+     }
+ }
+ 
++// Large-M/K/N sm_121 FP8 Tensor Core (QMMA.16832) pfdense kernel for K2=10 and K2=12 mul1:
++// BM=256, BN=128, WM=8, WN=2 (512 threads, MINB=1 -> 16 warps/SM), KS_Q=2 (K_STEP=64), NST=3 (80,896 B / 83,968 B SMEM),
++// halves EXL3 decode ALU & weight reads per FLOP with interleaved decode inside MMA loop (0 spills, bit-exact to pfd_fp8_body).
++template <int K2>
++__device__ __forceinline__ void pfd_fp8_bm256_body(const Args a, const float* __restrict__ xsc) {
++    constexpr int BM = 256, WN = 2, NW = 16, THREADS = 512, MT = 2, NT = 4;
++    constexpr int KS_Q = 2, NST = 3, K_STEP = 64, CPR = 4, KT16 = 4, TW = 4 * K2;
++    constexpr int A_BYTES = BM * K_STEP;
++    constexpr int W_BYTES = KT16 * 8 * TW * 4;
++    constexpr int STAGE = A_BYTES + W_BYTES;
++    constexpr int RING = NST * STAGE;
++    constexpr int BBUF = KT16 * 8 * 32 * 8;
++    constexpr int TPW = (KT16 * 8) / NW; // 2 (half of BM=128)
++    qmm_frag::grid_launch();
++    extern __shared__ __align__(128) unsigned char smem[];
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    const int wm = warp / WN, wn = warp % WN;
++    const int g = lane >> 2, t = lane & 3;
++    const int M = a.M, K = a.K, NB = a.N >> 7, S = K / K_STEP;
++
++    const int pid = blockIdx.x, nm = (M + BM - 1) / BM;
++    const int per = a.group * NB, first = (pid / per) * a.group;
++    const int rows = min(nm - first, a.group);
++    const int pm = first + (pid % per) % rows, pn = (pid % per) / rows;
++    const int m0 = pm * BM;
++    const uint32_t* Tb = a.T + (size_t)pn * a.stride_nb;
++    const uint8_t* x8 = static_cast<const uint8_t*>(a.xh);
++    unsigned char* bdec = smem + RING;
++
++    int lword, loff;
++    lane_start<K2>(lane, lword, loff);
++    const int w1_idx = (lword + 1 >= TW) ? (lword + 1 - TW) : (lword + 1);
++    const int w2_idx = (lword + 2 >= TW) ? (lword + 2 - TW) : (lword + 2);
++
++    constexpr int A_ITERS = (BM * CPR) / THREADS; // 2
++    const uint8_t* a_src[A_ITERS];
++    uint32_t a_dst[A_ITERS];
++    bool a_ok[A_ITERS];
++#pragma unroll
++    for (int u = 0; u < A_ITERS; ++u) {
++        const int i = threadIdx.x + u * THREADS;
++        const int r = i / CPR, c = i % CPR;
++        a_ok[u] = m0 + r < M;
++        a_src[u] = x8 + (size_t)(a_ok[u] ? m0 + r : 0) * K + c * 16;
++        a_dst[u] = (uint32_t)(r * K_STEP + (c ^ ((r >> 1) & 3)) * 16);
++    }
++
++    constexpr int W_TOTAL = KT16 * 8 * K2; // 320 (K2=10) or 384 (K2=12) <= 512
++    const bool w_live = threadIdx.x < W_TOTAL;
++    const uint32_t* w_src = Tb;
++    uint32_t w_dst = 0;
++    if (w_live) {
++        const int kk = threadIdx.x / (8 * K2), q = threadIdx.x % (8 * K2);
++        w_src = Tb + (size_t)kk * a.stride_k + q * 4;
++        w_dst = (uint32_t)(kk * 8 * TW + q * 4);
++    }
++    const size_t w_stride = (size_t)KT16 * a.stride_k;
++
++    auto load_a = [&](int s) {
++        uint8_t* A = smem + (s % NST) * STAGE;
++        const int k0 = s * K_STEP;
++#pragma unroll
++        for (int u = 0; u < A_ITERS; ++u) {
++            if (a_ok[u]) cp_async16_l2(A + a_dst[u], a_src[u] + k0);
++            else cp_async16(A + a_dst[u], a_src[u] + k0, false);
++        }
++    };
++    auto load_w = [&](int s, int slot) {
++        uint32_t* W = reinterpret_cast<uint32_t*>(smem + slot * STAGE + A_BYTES);
++        if (w_live) cp_async16_l2(W + w_dst, w_src + (size_t)s * w_stride);
++    };
++    auto words_of = [&](int slot) { return reinterpret_cast<const uint32_t*>(smem + slot * STAGE + A_BYTES); };
++    auto bbuf = [&](int b) { return reinterpret_cast<uint2*>(bdec + b * BBUF); };
++
++    float acc[MT][2 * NT][4];
++#pragma unroll
++    for (int i = 0; i < MT; ++i)
++#pragma unroll
++        for (int j = 0; j < 2 * NT; ++j)
++#pragma unroll
++            for (int c = 0; c < 4; ++c) acc[i][j][c] = 0.f;
++
++    load_w(0, NST - 1);
++    cp_commit();
++    qmm_frag::grid_wait();
++#pragma unroll
++    for (int s = 0; s < NST - 1; ++s) {
++        if (s < S) load_a(s);
++        if (s + 1 < S) load_w(s + 1, s);
++        cp_commit();
++    }
++    cp_wait<NST - 1>();
++    bar_sync();
++    {
++        const uint32_t* W0 = words_of(NST - 1);
++        uint2* D0 = bbuf(0);
++#pragma unroll
++        for (int i = 0; i < TPW; ++i) {
++            const int ti = warp * TPW + i;
++            D0[ti * 32 + lane] = pfd_frag_e4m3<K2>(W0 + ti * TW, lword, w1_idx, w2_idx, loff);
++        }
++    }
++
++#pragma unroll 1
++    for (int s = 0; s < S; ++s) {
++        cp_wait<NST - 2>();
++        bar_sync();
++        {
++            const int f = s + NST - 1;
++            if (f < S) load_a(f);
++            if (f + 1 < S) load_w(f + 1, f % NST);
++            cp_commit();
++        }
++        const uint8_t* A = smem + (s % NST) * STAGE;
++        const uint2* D = bbuf(s & 1);
++        const uint32_t* Wnext = words_of(s % NST);
++        uint2* Dnext = bbuf((s + 1) & 1);
++#pragma unroll
++        for (int kq = 0; kq < KS_Q; ++kq) {
++            uint32_t af[MT][4];
++#pragma unroll
++            for (int mt = 0; mt < MT; ++mt) {
++                const int r = (wm * MT + mt) * 16 + (lane & 15);
++                const int c = 2 * kq + (lane >> 4);
++                ldmatrix4(af[mt], A + r * K_STEP + (c ^ ((r >> 1) & 3)) * 16);
++            }
++            const bool do_dec = (s + 1 < S);
++            uint32_t dec_hi = 0u, dec_mid = 0u, dec_lo = 0u;
++            uint32_t dec_x = 0u, dec_y = 0u;
++            if (do_dec) {
++                const uint32_t* tile = Wnext + (warp * TPW + kq) * TW;
++                const uint32_t a0 = tile[lword], a1 = tile[w1_idx], a2 = tile[w2_idx];
++                dec_hi = __funnelshift_l(a1, a0, loff);
++                dec_mid = __funnelshift_l(a2, a1, loff);
++                dec_lo = a2 << loff;
++            }
++#pragma unroll
++            for (int nt = 0; nt < NT; ++nt) {
++                const uint2 bb0 = D[((2 * kq + 0) * 8 + wn * NT + nt) * 32 + lane];
++                const uint2 bb1 = D[((2 * kq + 1) * 8 + wn * NT + nt) * 32 + lane];
++#pragma unroll
++                for (int mt = 0; mt < MT; ++mt) {
++                    pfd_mma16832_e4m3(acc[mt][2 * nt + 0], af[mt], bb0.x, bb1.x);
++                    pfd_mma16832_e4m3(acc[mt][2 * nt + 1], af[mt], bb0.y, bb1.y);
++                }
++                if (nt == 0 && do_dec) {
++                    uint32_t s0 = window16(dec_hi, dec_mid, dec_lo, stream_end<K2>(0) - stream_end<K2>(0));
++                    uint32_t s1 = window16(dec_hi, dec_mid, dec_lo, stream_end<K2>(1) - stream_end<K2>(0));
++                    uint32_t s2 = window16(dec_hi, dec_mid, dec_lo, stream_end<K2>(2) - stream_end<K2>(0));
++                    uint32_t s3 = window16(dec_hi, dec_mid, dec_lo, stream_end<K2>(3) - stream_end<K2>(0));
++                    dec_x = pfd_decode4_e4m3(s0, s1, s2, s3);
++                }
++                if (nt == 2 && do_dec) {
++                    uint32_t s4 = window16(dec_hi, dec_mid, dec_lo, stream_end<K2>(4) - stream_end<K2>(0));
++                    uint32_t s5 = window16(dec_hi, dec_mid, dec_lo, stream_end<K2>(5) - stream_end<K2>(0));
++                    uint32_t s6 = window16(dec_hi, dec_mid, dec_lo, stream_end<K2>(6) - stream_end<K2>(0));
++                    uint32_t s7 = window16(dec_hi, dec_mid, dec_lo, stream_end<K2>(7) - stream_end<K2>(0));
++                    dec_y = pfd_decode4_e4m3(s4, s5, s6, s7);
++                }
++            }
++            if (do_dec) {
++                Dnext[(warp * TPW + kq) * 32 + lane] = make_uint2(dec_x, dec_y);
++            }
++        }
++    }
++    cp_wait<0>();
++    bar_sync();
++
++    constexpr int ES = 132;
++    float* E = reinterpret_cast<float*>(smem);
++    const int col_n = pn * 128 + 4 * lane;
++    const uint2 sv2 = *reinterpret_cast<const uint2*>(static_cast<const half*>(a.svh) + col_n);
++    const half* hsv = reinterpret_cast<const half*>(&sv2);
++    float fsv[4], fbb[4];
++#pragma unroll
++    for (int j = 0; j < 4; ++j) fsv[j] = __half2float(hsv[j]) * HAD_SCALE;
++    const bool has_bias = a.bias != nullptr;
++    if (has_bias) {
++        const uint2 b2 = *reinterpret_cast<const uint2*>(static_cast<const half*>(a.bias) + col_n);
++        const half* hbb = reinterpret_cast<const half*>(&b2);
++#pragma unroll
++        for (int j = 0; j < 4; ++j) fbb[j] = __half2float(hbb[j]);
++    }
++#pragma unroll
++    for (int hf = 0; hf < 2; ++hf) {
++#pragma unroll
++        for (int mt = 0; mt < MT; ++mt) {
++            if (hf > 0 || mt > 0) bar_sync();
++            if ((wm >> 2) == hf) {
++                const int lwm = wm & 3;
++#pragma unroll
++                for (int j = 0; j < 2 * NT; ++j) {
++                    const int col = 16 * (wn * NT + (j >> 1)) + 8 * (j & 1) + 2 * t;
++                    const int r0 = lwm * 16 + g, r1 = r0 + 8;
++                    *reinterpret_cast<float2*>(E + r0 * ES + col) = make_float2(acc[mt][j][0], acc[mt][j][1]);
++                    *reinterpret_cast<float2*>(E + r1 * ES + col) = make_float2(acc[mt][j][2], acc[mt][j][3]);
++                }
++            }
++            bar_sync();
++            for (int rr = warp; rr < 64; rr += NW) {
++                const int r_wm = hf * 4 + (rr >> 4), r_in = rr & 15;
++                const long long grow = m0 + (r_wm * MT + mt) * 16 + r_in;
++                if (grow < M) {
++                    const float rsc = xsc[grow];
++                    const float4 e4 = *reinterpret_cast<const float4*>(E + rr * ES + 4 * lane);
++                    float v[4] = {e4.x, e4.y, e4.z, e4.w};
++                    fwht128(v, lane);
++#pragma unroll
++                    for (int j = 0; j < 4; ++j) {
++                        const float s = fsv[j] * rsc;
++                        v[j] = has_bias ? __fmaf_rn(v[j], s, fbb[j]) : __fmul_rn(v[j], s);
++                    }
++                    const long long at = grow * a.o_stride + col_n;
++                    if (a.out_type == OUT_BF16) {
++                        __nv_bfloat162 b0 = __floats2bfloat162_rn(v[0], v[1]);
++                        __nv_bfloat162 b1 = __floats2bfloat162_rn(v[2], v[3]);
++                        uint2 u; u.x = *reinterpret_cast<uint32_t*>(&b0); u.y = *reinterpret_cast<uint32_t*>(&b1);
++                        *reinterpret_cast<uint2*>(static_cast<__nv_bfloat16*>(a.out) + at) = u;
++                    } else if (a.out_type == OUT_F32) {
++                        *reinterpret_cast<float4*>(static_cast<float*>(a.out) + at) = make_float4(v[0], v[1], v[2], v[3]);
++                    } else if (a.out_type == OUT_Q16_I32) {
++                        int4 q;
++                        q.x = __float2int_rn(fminf(fmaxf(v[0] * 65536.0f, -2.0e8f), 2.0e8f));
++                        q.y = __float2int_rn(fminf(fmaxf(v[1] * 65536.0f, -2.0e8f), 2.0e8f));
++                        q.z = __float2int_rn(fminf(fmaxf(v[2] * 65536.0f, -2.0e8f), 2.0e8f));
++                        q.w = __float2int_rn(fminf(fmaxf(v[3] * 65536.0f, -2.0e8f), 2.0e8f));
++                        *reinterpret_cast<int4*>(static_cast<int*>(a.out) + at) = q;
++                    } else {
++                        half2 h0 = __floats2half2_rn(v[0], v[1]);
++                        half2 h1 = __floats2half2_rn(v[2], v[3]);
++                        uint2 u; u.x = *reinterpret_cast<uint32_t*>(&h0); u.y = *reinterpret_cast<uint32_t*>(&h1);
++                        *reinterpret_cast<uint2*>(static_cast<half*>(a.out) + at) = u;
++                    }
++                }
++            }
++        }
++    }
++}
++
+ }  // namespace dsv41_pfd
+ 
+ // every kernel of a width, explicitly (the sm_121 compile test builds the .cu files alone)
+diff --git a/zig/kernels/cuda/exl3_block/pfdense_k10.cu b/zig/kernels/cuda/exl3_block/pfdense_k10.cu
+index 0b1268b..4a85036 100644
+--- a/zig/kernels/cuda/exl3_block/pfdense_k10.cu
++++ b/zig/kernels/cuda/exl3_block/pfdense_k10.cu
+@@ -21,3 +21,7 @@ DSV41_PFD_WIDTH(10)
+ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_pfd_fp8_k10(const dsv41_pfd::Args a, const float* __restrict__ xsc) {
+     dsv41_pfd::pfd_fp8_body<10>(a, xsc);
+ }
++
++extern "C" __global__ void __launch_bounds__(512, 1) tf_exl3_pfd_fp8_256_k10(const dsv41_pfd::Args a, const float* __restrict__ xsc) {
++    dsv41_pfd::pfd_fp8_bm256_body<10>(a, xsc);
++}
+diff --git a/zig/kernels/cuda/exl3_block/pfdense_k12.cu b/zig/kernels/cuda/exl3_block/pfdense_k12.cu
+index 96231a3..4a7b322 100644
+--- a/zig/kernels/cuda/exl3_block/pfdense_k12.cu
++++ b/zig/kernels/cuda/exl3_block/pfdense_k12.cu
+@@ -21,3 +21,7 @@ DSV41_PFD_WIDTH(12)
+ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_pfd_fp8_k12(const dsv41_pfd::Args a, const float* __restrict__ xsc) {
+     dsv41_pfd::pfd_fp8_body<12>(a, xsc);
+ }
++
++extern "C" __global__ void __launch_bounds__(512, 1) tf_exl3_pfd_fp8_256_k12(const dsv41_pfd::Args a, const float* __restrict__ xsc) {
++    dsv41_pfd::pfd_fp8_bm256_body<12>(a, xsc);
++}
+diff --git a/zig/kernels/cuda/exl3_experts.cu b/zig/kernels/cuda/exl3_experts.cu
+index a6b469a..b6e03aa 100644
+--- a/zig/kernels/cuda/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_experts.cu
+@@ -1865,19 +1865,20 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_k5_mul1_n
+     }
+ }
+ 
+-// Native sm_121 FP8 Tensor Core (QMMA.16832) 2.5-bit mul1 down_k5_m1_atomic (128 cols/CTA, 128-K fused scale, ST=4, 0 spills, G=16).
++// Native sm_121 FP8 Tensor Core (QMMA.16832) 2.5-bit mul1 down_k5_m1_atomic (128 cols/CTA, 128-K fused scale, ST=4, 0 spills).
+ template <int NB_>
+ __device__ __forceinline__ void down_k5_m1_fp8_128k_loop(
+         uint8_t* stage, const uint8_t* x_src, uint32_t x_dst, bool x_valid, bool x_live,
+         const uint32_t* w_src, uint32_t w_dst, bool w_live,
+         const float* xd_sc_row, bool sc_valid,
+         size_t w_chunk_stride, int chunks, int warp, int lane, int lword, int w1_k5, int loff,
++        const uint32_t (&ld0)[4], const uint32_t (&ld1)[4],
+         float (&acc)[TNB][4], bool full_x) {
+     constexpr int TKT_ = 4, ST_ = 4, TW = tile_words<5>();
+     constexpr int X_B = TPM * 64;             // 4,096 B
+     constexpr int W_B = 8 * TKT_ * TW * 4;    // 2,560 B
+-    constexpr int SC_B = TPM * 4;             // 256 B
+-    constexpr int STAGE_B = X_B + W_B + SC_B; // 6,912 B -> 4 stages = 27,648 B
++    constexpr int STAGE_B = X_B + W_B;        // 6,656 B -> 4 stages = 26,624 B + 4*256 B sc_ring = 27,648 B
++    float* sc_ring = reinterpret_cast<float*>(stage + (size_t)ST_ * STAGE_B);
+     const int t = lane & 3;
+     auto dec_w32 = [&](const uint32_t* ws_base, int kq, uint32_t (&ai)[4]) {
+         dec_k5_e4m3_half(ws_base + ((size_t)(2 * kq + 0) * 8 + warp) * TW, lword, w1_k5, loff, ai[0], ai[1]);
+@@ -1903,8 +1904,7 @@ __device__ __forceinline__ void down_k5_m1_fp8_128k_loop(
+             cp_async16_l2(wdst + w_dst, w_src + (size_t)chunk * w_chunk_stride);
+         }
+         if ((chunk & 1) == 0 && threadIdx.x < TPM) {
+-            float* sc_dst = reinterpret_cast<float*>(dst + X_B + W_B);
+-            sc_dst[threadIdx.x] = sc_valid ? xd_sc_row[chunk >> 1] : 0.0f;
++            sc_ring[((chunk >> 1) & 3) * TPM + threadIdx.x] = sc_valid ? xd_sc_row[chunk >> 1] : 0.0f;
+         }
+     };
+ #pragma unroll
+@@ -1920,7 +1920,6 @@ __device__ __forceinline__ void down_k5_m1_fp8_128k_loop(
+         for (int j = 0; j < 2 * NB_; ++j) {
+             sub[j][0] = 0.f; sub[j][1] = 0.f; sub[j][2] = 0.f; sub[j][3] = 0.f;
+         }
+-        float s0_arr[2 * NB_], s1_arr[2 * NB_];
+ #pragma unroll
+         for (int p2 = 0; p2 < 2; ++p2) {
+             const int cc = c + p2;
+@@ -1930,45 +1929,44 @@ __device__ __forceinline__ void down_k5_m1_fp8_128k_loop(
+             cp_commit();
+             const uint8_t* base = stage + (size_t)st * STAGE_B;
+             const uint32_t* ws = reinterpret_cast<const uint32_t*>(base + X_B);
+-            if (p2 == 0) {
+-                const float* sc_sh = reinterpret_cast<const float*>(base + X_B + W_B);
++            uint32_t rx[NB_][4], ai0[4], ai1[4];
+ #pragma unroll
+-                for (int j = 0; j < 2 * NB_; ++j) {
+-                    s0_arr[j] = sc_sh[j * 8 + 2 * t];
+-                    s1_arr[j] = sc_sh[j * 8 + 2 * t + 1];
+-                }
+-            }
+-            uint32_t ai0[4], ai1[4];
++            for (int jb = 0; jb < NB_; ++jb) ldmatrix4(rx[jb], base + ld0[jb]);
+             dec_w32(ws, 0, ai0);
++            constexpr int MID = (NB_ >= 2) ? 2 : 1;
+ #pragma unroll
+-            for (int jb = 0; jb < NB_; ++jb) {
+-                const int row = jb * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
+-                const int ch = (lane >> 3) & 1;
+-                uint32_t rx[4];
+-                ldmatrix4(rx, base + (size_t)row * 64 + (ch ^ ((row >> 1) & 3)) * 16);
+-                mma16832_e4m3(sub[2 * jb], ai0, rx[0], rx[1]);
+-                mma16832_e4m3(sub[2 * jb + 1], ai0, rx[2], rx[3]);
++            for (int jb = 0; jb < MID; ++jb) {
++                mma16832_e4m3(sub[2 * jb], ai0, rx[jb][0], rx[jb][1]);
++                mma16832_e4m3(sub[2 * jb + 1], ai0, rx[jb][2], rx[jb][3]);
+             }
+             dec_w32(ws, 1, ai1);
++#pragma unroll
++            for (int jb = MID; jb < NB_; ++jb) {
++                mma16832_e4m3(sub[2 * jb], ai0, rx[jb][0], rx[jb][1]);
++                mma16832_e4m3(sub[2 * jb + 1], ai0, rx[jb][2], rx[jb][3]);
++            }
++#pragma unroll
++            for (int jb = 0; jb < NB_; ++jb) ldmatrix4(rx[jb], base + ld1[jb]);
+ #pragma unroll
+             for (int jb = 0; jb < NB_; ++jb) {
+-                const int row = jb * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
+-                const int ch = 2 + ((lane >> 3) & 1);
+-                uint32_t rx[4];
+-                ldmatrix4(rx, base + (size_t)row * 64 + (ch ^ ((row >> 1) & 3)) * 16);
+-                mma16832_e4m3(sub[2 * jb], ai1, rx[0], rx[1]);
+-                mma16832_e4m3(sub[2 * jb + 1], ai1, rx[2], rx[3]);
++                mma16832_e4m3(sub[2 * jb], ai1, rx[jb][0], rx[jb][1]);
++                mma16832_e4m3(sub[2 * jb + 1], ai1, rx[jb][2], rx[jb][3]);
++            }
++            if (p2 == 1) {
++                const float* sc_sh0 = sc_ring + ((c >> 1) & 3) * TPM;
++#pragma unroll
++                for (int j = 0; j < 2 * NB_; ++j) {
++                    const float s0 = sc_sh0[j * 8 + 2 * t];
++                    const float s1 = sc_sh0[j * 8 + 2 * t + 1];
++                    acc[j][0] = __fmaf_rn(sub[j][0], s0, acc[j][0]);
++                    acc[j][1] = __fmaf_rn(sub[j][1], s1, acc[j][1]);
++                    acc[j][2] = __fmaf_rn(sub[j][2], s0, acc[j][2]);
++                    acc[j][3] = __fmaf_rn(sub[j][3], s1, acc[j][3]);
++                }
+             }
+             if (++st == ST_) st = 0;
+             if (++st_n == ST_) st_n = 0;
+         }
+-#pragma unroll
+-        for (int j = 0; j < 2 * NB_; ++j) {
+-            acc[j][0] = __fmaf_rn(sub[j][0], s0_arr[j], acc[j][0]);
+-            acc[j][1] = __fmaf_rn(sub[j][1], s1_arr[j], acc[j][1]);
+-            acc[j][2] = __fmaf_rn(sub[j][2], s0_arr[j], acc[j][2]);
+-            acc[j][3] = __fmaf_rn(sub[j][3], s1_arr[j], acc[j][3]);
+-        }
+     }
+ }
+ 
+@@ -2031,22 +2029,30 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_k5_m1_a
+     int lword, loff;
+     lane_start<5>(lane, lword, loff);
+     const int w1_k5 = (lword + 1 >= TW) ? 0 : (lword + 1);
++    uint32_t ld0[4], ld1[4];
++#pragma unroll
++    for (int jb = 0; jb < 4; ++jb) {
++        const int row = jb * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
++        const int ch0 = (lane >> 3) & 1;
++        ld0[jb] = (uint32_t)((size_t)row * 64 + (ch0 ^ ((row >> 1) & 3)) * 16);
++        ld1[jb] = (uint32_t)((size_t)row * 64 + ((2 + ch0) ^ ((row >> 1) & 3)) * 16);
++    }
+ 
+     if (cnt == TPM) {
+         down_k5_m1_fp8_128k_loop<4>(smem_raw, x_src, x_dst, x_valid, x_live, w_src, w_dst, w_live,
+-            xd_sc_row, sc_valid, w_chunk_stride, chunks, warp, lane, lword, w1_k5, loff, acc, true);
++            xd_sc_row, sc_valid, w_chunk_stride, chunks, warp, lane, lword, w1_k5, loff, ld0, ld1, acc, true);
+     } else if (nblocks == 1) {
+         down_k5_m1_fp8_128k_loop<1>(smem_raw, x_src, x_dst, x_valid, x_live, w_src, w_dst, w_live,
+-            xd_sc_row, sc_valid, w_chunk_stride, chunks, warp, lane, lword, w1_k5, loff, acc, false);
++            xd_sc_row, sc_valid, w_chunk_stride, chunks, warp, lane, lword, w1_k5, loff, ld0, ld1, acc, false);
+     } else if (nblocks == 2) {
+         down_k5_m1_fp8_128k_loop<2>(smem_raw, x_src, x_dst, x_valid, x_live, w_src, w_dst, w_live,
+-            xd_sc_row, sc_valid, w_chunk_stride, chunks, warp, lane, lword, w1_k5, loff, acc, false);
++            xd_sc_row, sc_valid, w_chunk_stride, chunks, warp, lane, lword, w1_k5, loff, ld0, ld1, acc, false);
+     } else if (nblocks == 3) {
+         down_k5_m1_fp8_128k_loop<3>(smem_raw, x_src, x_dst, x_valid, x_live, w_src, w_dst, w_live,
+-            xd_sc_row, sc_valid, w_chunk_stride, chunks, warp, lane, lword, w1_k5, loff, acc, false);
++            xd_sc_row, sc_valid, w_chunk_stride, chunks, warp, lane, lword, w1_k5, loff, ld0, ld1, acc, false);
+     } else {
+         down_k5_m1_fp8_128k_loop<4>(smem_raw, x_src, x_dst, x_valid, x_live, w_src, w_dst, w_live,
+-            xd_sc_row, sc_valid, w_chunk_stride, chunks, warp, lane, lword, w1_k5, loff, acc, false);
++            xd_sc_row, sc_valid, w_chunk_stride, chunks, warp, lane, lword, w1_k5, loff, ld0, ld1, acc, false);
+     }
+     cp_wait<0>();
+     __syncthreads();
+diff --git a/zig/src/cuda/exl3.zig b/zig/src/cuda/exl3.zig
+index 2d7e974..cb07ffe 100644
+--- a/zig/src/cuda/exl3.zig
++++ b/zig/src/cuda/exl3.zig
+@@ -481,6 +481,8 @@ pub const Pfdense = struct {
+     fn_k12: Function,
+     fn_fp8_k10: Function,
+     fn_fp8_k12: Function,
++    fn_fp8_256_k10: Function,
++    fn_fp8_256_k12: Function,
+ 
+     const ArgsC = extern struct {
+         xh: u64,
+@@ -508,9 +510,13 @@ pub const Pfdense = struct {
+         const fn_k12 = try mod_k12.function("_ZN9dsv41_pfd10pfd_kernelILi12ELb0ENS_3CfgILi128ELi4ELi2ELi2ELi2EEEEEvNS_4ArgsE");
+         const fn_fp8_k10 = try mod_k10.function("tf_exl3_pfd_fp8_k10");
+         const fn_fp8_k12 = try mod_k12.function("tf_exl3_pfd_fp8_k12");
++        const fn_fp8_256_k10 = try mod_k10.function("tf_exl3_pfd_fp8_256_k10");
++        const fn_fp8_256_k12 = try mod_k12.function("tf_exl3_pfd_fp8_256_k12");
+         try fn_fp8_k10.allowDynamicShared(43008);
+         try fn_fp8_k12.allowDynamicShared(45056);
+-        return .{ .mod_k10 = mod_k10, .mod_k12 = mod_k12, .fn_k10 = fn_k10, .fn_k12 = fn_k12, .fn_fp8_k10 = fn_fp8_k10, .fn_fp8_k12 = fn_fp8_k12 };
++        try fn_fp8_256_k10.allowDynamicShared(80896);
++        try fn_fp8_256_k12.allowDynamicShared(83968);
++        return .{ .mod_k10 = mod_k10, .mod_k12 = mod_k12, .fn_k10 = fn_k10, .fn_k12 = fn_k12, .fn_fp8_k10 = fn_fp8_k10, .fn_fp8_k12 = fn_fp8_k12, .fn_fp8_256_k10 = fn_fp8_256_k10, .fn_fp8_256_k12 = fn_fp8_256_k12 };
+     }
+ 
+     pub fn unload(p: *Pfdense) void {
+@@ -583,10 +589,28 @@ pub const Pfdense = struct {
+         return p.launchPreRot(s, w, m, y, out_type, o_stride, xh, lin.pdl);
+     }
+ 
++    var pfd_fp8_256_mode: std.atomic.Value(u8) = .init(0); // 0=unchecked, 1=off, 2=on
++    fn pfdFp8_256On() bool {
++        const v = pfd_fp8_256_mode.load(.monotonic);
++        if (v != 0) return v == 2;
++        const mode: u8 = if (std.c.getenv("TF_GLM_PFD_FP8_256")) |s| (if (s[0] == '0') 1 else 2) else 2;
++        pfd_fp8_256_mode.store(mode, .monotonic);
++        return mode == 2;
++    }
++
+     fn launchPreRotFp8(p: *const Pfdense, s: Stream, w: Weight, m: usize, y: u64, out_type: c_int, o_stride: usize, x8: u64, xsc: u64, pdl: bool) !void {
+         if (!supports(w) or m == 0 or x8 == 0 or xsc == 0) return error.Exl3Shape;
+-        const fn_k = if (w.halves == 10) p.fn_fp8_k10 else p.fn_fp8_k12;
+-        const smem: u32 = if (w.halves == 10) 43008 else 45056;
++        const use_256 = pfdFp8_256On() and w.k >= 4096 and ((m >= 3072 and w.n >= 4096) or (m >= 2048 and w.n >= 6144));
++        const fn_k = if (use_256)
++            (if (w.halves == 10) p.fn_fp8_256_k10 else p.fn_fp8_256_k12)
++        else
++            (if (w.halves == 10) p.fn_fp8_k10 else p.fn_fp8_k12);
++        const smem: u32 = if (use_256)
++            (if (w.halves == 10) 80896 else 83968)
++        else
++            (if (w.halves == 10) 43008 else 45056);
++        const bm: usize = if (use_256) 256 else 128;
++        const threads: u32 = if (use_256) 512 else 256;
+         const group: c_int = if (w.n >= 16384) 8 else if (w.n >= 4096) 4 else 1;
+         var args: launch_.Args = .{};
+         args.add(ArgsC{
+@@ -606,8 +630,8 @@ pub const Pfdense = struct {
+         });
+         args.add(xsc);
+         try launch_.launch(fn_k, .{
+-            .grid = .{ .x = @intCast(((m + 127) / 128) * (w.n >> 7)), .y = 1, .z = 1 },
+-            .block = .{ .x = 256, .y = 1, .z = 1 },
++            .grid = .{ .x = @intCast(((m + bm - 1) / bm) * (w.n >> 7)), .y = 1, .z = 1 },
++            .block = .{ .x = threads, .y = 1, .z = 1 },
+             .shared = smem,
+             .pdl = pdl,
+         }, s, &args);
+diff --git a/zig/src/cuda/exl3_prompt.zig b/zig/src/cuda/exl3_prompt.zig
+index 8255dce..fe2cf16 100644
+--- a/zig/src/cuda/exl3_prompt.zig
++++ b/zig/src/cuda/exl3_prompt.zig
+@@ -113,6 +113,27 @@ fn expertsDownFp8On() bool {
+     experts_down_fp8_mode.store(mode, .monotonic);
+     return mode == 2;
+ }
++var experts_down_fp8_g: std.atomic.Value(u32) = .init(0); // 0=unchecked, 1=default, >1=value+1
++fn expertsDownFp8Groups(total_cb: usize, width: usize) usize {
++    var v = experts_down_fp8_g.load(.monotonic);
++    if (v == 0) {
++        const parsed: u32 = if (std.c.getenv("TF_GLM_DOWN_FP8_G")) |s|
++            std.fmt.parseInt(u32, std.mem.span(s), 10) catch 0
++        else
++            0;
++        v = if (parsed == 0) 1 else parsed + 1;
++        experts_down_fp8_g.store(v, .monotonic);
++    }
++    if (v > 1) {
++        const g: usize = v - 1;
++        if (g >= 1 and (total_cb % g) == 0) return g;
++    }
++    // W >= 1024 (TP=2 GLM-5.3-Flash: 33.5 MiB Xd8 at 4K rows > 24 MiB L2): G=8 avoids 16x Xd8 re-reads (-15 ms/4K, -18 ms/2K).
++    if (width >= 1024 and (total_cb % 8) == 0) return 8;
++    if ((total_cb % 16) == 0) return 16;
++    if ((total_cb % 8) == 0) return 8;
++    return 1;
++}
+ 
+ pub const Kernels = struct {
+     rotate: Function,
+@@ -290,7 +311,7 @@ pub const Kernels = struct {
+         if (zero_sy) try s.d.check(s.d.api.cuMemsetD32Async(sy, 0, rows * l.dims, s.handle), "cuMemsetD32Async");
+         if (use_fp8_down) {
+             const total_cb = l.dims / 128;
+-            const groups: usize = if ((total_cb % 16) == 0) 16 else if ((total_cb % 8) == 0) 8 else 1;
++            const groups: usize = expertsDownFp8Groups(total_cb, l.width);
+             const cb_per_g: usize = total_cb / groups;
+             try go(k.down_k5_m1_atomic_mul1_fp8, s, .{ cb_per_g, items, groups }, 256, e.pdl, .{ sc.xd, xd_sc_ptr, l.down, p.items, p.counts, p.members, l.svh_d, wts, sy, i(l.width), i(l.dims), i(sc.slots), i(cb_per_g), skip_id, contig_xd });
+         } else if (l.codebook == .mul1 and w.d == 5 and (l.dims % 256) == 0) {
+diff --git a/zig/src/families/glm/cuda_forward.zig b/zig/src/families/glm/cuda_forward.zig
+index c74b9f4..46fe004 100644
+--- a/zig/src/families/glm/cuda_forward.zig
++++ b/zig/src/families/glm/cuda_forward.zig
+@@ -432,7 +432,7 @@ pub fn exl3AtomicSyOn() bool {
+             .mixer => true,
+             .ffn => switch (l.ffn) {
+                 .dense => true,
+-                .moe => f.useSharedInFfn(l, total_rows, prefill),
++                .moe => f.useSharedInFfn(l, total_rows, prefill) or usePiecedAtomicSy(l, total_rows, prefill),
+             },
+         };
+     }
+@@ -452,7 +452,7 @@ pub fn exl3AtomicSyOn() bool {
+                 .moe => |m| if (f.useSharedInFfn(l, total_rows, b.prefill))
+                     (if (wide) try moe.fillAtomicEyOnly(f.moeKernels(), f.stream, m, b.moe, lo, hi, out) else try moe.fillAtomicEyOnlyBf16(f.moeKernels(), f.stream, m, b.moe, lo, hi, out))
+                 else if (usePiecedAtomicSy(l, total_rows, b.prefill))
+-                    try moe.fillAtomic(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, lo, hi, out)
++                    (if (wide) try moe.fillAtomic(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, lo, hi, out) else try moe.fillAtomicBf16(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, lo, hi, out))
+                 else
+                     try moe.fill(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, lo, hi, b.prefill, out),
+             },
+diff --git a/zig/src/families/glm/cuda_forward_pair.zig b/zig/src/families/glm/cuda_forward_pair.zig
+index 3331751..e648568 100644
+--- a/zig/src/families/glm/cuda_forward_pair.zig
++++ b/zig/src/families/glm/cuda_forward_pair.zig
+@@ -64,15 +64,6 @@ pub fn pairBody(a: *const Forward, b: *const Forward, ra: usize, rb: usize) !voi
+     }
+ }
+ 
+-var pair_bf16_mode: std.atomic.Value(u8) = .init(0); // 0=unchecked, 1=off, 2=on
+-fn pairBf16On() bool {
+-    const v = pair_bf16_mode.load(.monotonic);
+-    if (v != 0) return v == 2;
+-    const mode: u8 = if (std.c.getenv("TF_GLM_PAIR_BF16")) |s| (if (s[0] == '0') 1 else 2) else 2;
+-    pair_bf16_mode.store(mode, .monotonic);
+-    return mode == 2;
+-}
+-
+ /// A paired site: each piece filled on the main stream, then on the side stream its exchange, glue and (split) sharing.
+ fn exchangeGlue(f: *const Forward, p: *const Pieces, j: usize, site: Site, cut: []const [2]usize) !void {
+     const D = f.ranks[0].w.config.hidden;
+@@ -90,7 +81,7 @@ fn exchangeGlue(f: *const Forward, p: *const Pieces, j: usize, site: Site, cut:
+             const mine = share(n, world, r.w.share.rank);
+             break :blk g.canGlueZeroCopy(j, site, mine[1] - mine[0]);
+         };
+-        const bf16_part = zc_own and !f.ring and world == 2 and pairBf16On() and f.canFillBf16(f.ranks[0].w.layers[j], site, total_rows, f.ranks[0].b.prefill);
++        const bf16_part = zc_own and !f.ring and world == 2 and pieces.pairBf16On() and f.canFillBf16(f.ranks[0].w.layers[j], site, total_rows, f.ranks[0].b.prefill);
+         if (bf16_part) {
+             for (f.ranks) |r| try f.fillRowsWide(r, r.w.layers[j], site, lo, piece[1], total_rows, r.b.part + lo * D * 2, false);
+         } else {
+diff --git a/zig/src/families/glm/cuda_forward_pieces.zig b/zig/src/families/glm/cuda_forward_pieces.zig
+index d93d3d8..4143a96 100644
+--- a/zig/src/families/glm/cuda_forward_pieces.zig
++++ b/zig/src/families/glm/cuda_forward_pieces.zig
+@@ -1,4 +1,5 @@
+ //! The existing pieced prompt exchanges, isolated so their diagnostic spans stay beside each stream operation.
++const std = @import("std");
+ const cuda = @import("cuda");
+ const relay = @import("cuda_relay.zig");
+ const taps = @import("cuda_taps.zig");
+@@ -9,6 +10,25 @@ const Site = fw.Forward.Site;
+ const room = fw.Forward.room;
+ const share = fw.Forward.share;
+ 
++var pair_bf16_mode: std.atomic.Value(u8) = .init(0); // 0=unchecked, 1=off, 2=on
++pub fn pairBf16On() bool {
++    const v = pair_bf16_mode.load(.monotonic);
++    if (v != 0) return v == 2;
++    const mode: u8 = if (std.c.getenv("TF_GLM_PAIR_BF16")) |s| (if (s[0] == '0') 1 else 2) else 2;
++    pair_bf16_mode.store(mode, .monotonic);
++    return mode == 2;
++}
++
++pub fn useBf16Part(f: *const Forward, j: usize, site: Site, n: usize, total_rows: usize) bool {
++    if (!f.splits(n) or f.exchange != .nccl or f.ring) return false;
++    const r = f.ranks[0];
++    const world = r.w.share.world;
++    if (world != 2 or !pairBf16On()) return false;
++    const mine = share(n, world, r.w.share.rank);
++    if (!f.canGlueZeroCopy(j, site, mine[1] - mine[0])) return false;
++    return f.canFillBf16(r.w.layers[j], site, total_rows, r.b.prefill);
++}
++
+ /// overlap.ROW_STEP and PIECES_MAX: piece boundaries on the BF16 prompt matmul's 128-row blocks, at most 16 pieces.
+ pub const row_step = 128;
+ pub const max_pieces = 16;
+@@ -80,13 +100,22 @@ pub fn exchangePieces(f: *const Forward, p: *const Pieces, j: usize, site: Site,
+         const lo = piece[0];
+         const n = piece[1] - lo;
+         const split = f.splits(n);
+-        for (f.ranks) |r| try f.fillRows(r, r.w.layers[j], site, lo, piece[1], total_rows, if (split) r.b.part + lo * D * 4 else room(r, lo) + r.w.share.rank * n * D * 4);
++        const bf16_part = useBf16Part(f, j, site, n, total_rows);
++        if (bf16_part) {
++            for (f.ranks) |r| try f.fillRowsWide(r, r.w.layers[j], site, lo, piece[1], total_rows, r.b.part + lo * D * 2, false);
++        } else {
++            for (f.ranks) |r| try f.fillRows(r, r.w.layers[j], site, lo, piece[1], total_rows, if (split) r.b.part + lo * D * 4 else room(r, lo) + r.w.share.rank * n * D * 4);
++        }
+         try p.filled[q].record(f.stream);
+         var stamp = prof.span(f.prof, p.side, .wait_filled);
+         try p.side.wait(p.filled[q]);
+         stamp.end();
+         stamp = prof.span(f.prof, p.side, .partials);
+-        try partials(f, p, lo, n, split);
++        if (bf16_part) {
++            try partialsOptBf16(f, p, lo, n);
++        } else {
++            try partials(f, p, lo, n, split);
++        }
+         stamp.end();
+         try p.gathered[q].record(p.side);
+     }
+@@ -95,8 +124,10 @@ pub fn exchangePieces(f: *const Forward, p: *const Pieces, j: usize, site: Site,
+ /// overlap.Overlap.glue: each piece's glue once its exchange is in, its rows then shared on the second stream.
+ pub fn gluePieces(f: *const Forward, p: *const Pieces, j: usize, site: Site, cut: []const [2]usize) !void {
+     defer prof.context(f.prof, j, null, if (site == .mixer) .mixer else .ffn);
++    const D = f.ranks[0].w.config.hidden;
+     const world = f.ranks[0].w.share.world;
+     const last = site == .ffn and j + 1 == f.ranks[0].w.layers.len;
++    const total_rows = if (cut.len > 0) cut[cut.len - 1][1] else 0;
+     var sent: usize = 0;
+     for (cut, 0..) |piece, q| {
+         prof.context(f.prof, j, q, if (site == .mixer) .mixer else .ffn);
+@@ -109,9 +140,14 @@ pub fn gluePieces(f: *const Forward, p: *const Pieces, j: usize, site: Site, cut
+             for (f.ranks) |r| try f.glueRows(r, j, site, lo, piece[1], room(r, lo));
+             continue;
+         }
++        const bf16_part = useBf16Part(f, j, site, n, total_rows);
+         for (f.ranks) |r| {
+             const mine = share(n, world, r.w.share.rank);
+-            try f.glueRows(r, j, site, lo + mine[0], lo + mine[1], room(r, lo));
++            if (bf16_part) {
++                try f.glueRowsOwnBf16(r, j, site, lo + mine[0], lo + mine[1], room(r, lo), r.b.part + (lo + mine[0]) * D * 2, @intCast(r.w.share.rank));
++            } else {
++                try f.glueRows(r, j, site, lo + mine[0], lo + mine[1], room(r, lo));
++            }
+         }
+         try p.glues[q].record(f.stream);
+         stamp = prof.span(f.prof, p.side, .wait_glues);
+diff --git a/zig/src/families/glm/cuda_moe.zig b/zig/src/families/glm/cuda_moe.zig
+index 74b12bf..c59a1ac 100644
+--- a/zig/src/families/glm/cuda_moe.zig
++++ b/zig/src/families/glm/cuda_moe.zig
+@@ -146,6 +146,16 @@ pub fn fillAtomic(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64,
+     try glue.combineShared(k.set, stream, s.ey + lo * d * 4, true, s.sy + lo * d * 4, s.wts, out, n, d, 0);
+ }
+ 
++/// Same as `fillAtomic`, writing BF16 partial directly (pieced BF16 split partials).
++pub fn fillAtomicBf16(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, lo: usize, hi: usize, out: u64) !void {
++    try fillShared(k, stream, l, s, x, x_stride, lo, hi);
++    const stamp = prof_mod.span(k.prof, stream, .shared_expert);
++    defer stamp.end();
++    const d = l.routed.dims;
++    const n = hi - lo;
++    try glue.combineSharedBf16(k.set, stream, s.ey + lo * d * 4, s.sy + lo * d * 4, s.wts, out, n, d);
++}
++
+ /// moe_block's fill of rows lo..hi when fillSharedToEyI32 + bodyAtomicSy already accumulated both into s.ey[rows, D] Q16 int32.
+ pub fn fillAtomicEyOnly(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, lo: usize, hi: usize, out: u64) !void {
+     const stamp = prof_mod.span(k.prof, stream, .shared_expert);

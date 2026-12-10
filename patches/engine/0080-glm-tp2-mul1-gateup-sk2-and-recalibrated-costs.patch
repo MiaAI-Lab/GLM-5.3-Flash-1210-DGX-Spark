@@ -1,0 +1,74 @@
+diff --git a/zig/src/cuda/exl3_experts.zig b/zig/src/cuda/exl3_experts.zig
+index 5e6180c..945e16c 100644
+--- a/zig/src/cuda/exl3_experts.zig
++++ b/zig/src/cuda/exl3_experts.zig
+@@ -273,10 +273,13 @@ pub const Experts = struct {
+         const is_mul1 = l.codebook == .mul1;
+         // Dedicated quant-path split-K cutoffs:
+         // - mcg (2.33bpw, K2=4/6): keep original rows>=9 cutoff (C=1 rows<=8 bit-identical).
+-        // - mul1 (2.5bpw, K2=5): 2-step bundled load hits peak bandwidth at sk=1 from rows>=2, eliminating 4x sc.z split-K traffic.
++        // - mul1 (2.5bpw, K2=5): TP=1 (w=1536, 12 N-blocks) hits peak BW at sk=1 from rows>=2;
++        //   TP>=2 (w<=768, 6 N-blocks) uses uniform sk=2 from rows>=2 (-0.94/-0.44 ms routed GPU, row-count-invariant for all verify widths).
+         const g_sk_cut: usize = if (is_mul1) 2 else 9;
+         const g_sk: u32 = if (e.gateup_sk_env != 0 and e.gateup_sk_env <= plan_g_sk and d % (16 * e.gateup_sk_env * 4) == 0)
+             e.gateup_sk_env
++        else if (rows >= g_sk_cut and is_mul1 and w <= 768 and 2 <= plan_g_sk and d % (16 * 2 * 4) == 0)
++            2
+         else if (rows >= g_sk_cut and d % (16 * 4) == 0)
+             1
+         else
+@@ -480,10 +483,13 @@ pub const Experts = struct {
+         const is_mul1 = l.codebook == .mul1;
+         // Dedicated quant-path split-K cutoffs:
+         // - mcg (2.33bpw, K2=4/6): keep original rows>=9 cutoff (C=1 rows<=8 bit-identical).
+-        // - mul1 (2.5bpw, K2=5): 2-step bundled load hits peak bandwidth at sk=1 from rows>=2, eliminating 4x sc.z split-K traffic.
++        // - mul1 (2.5bpw, K2=5): TP=1 (w=1536, 12 N-blocks) hits peak BW at sk=1 from rows>=2;
++        //   TP>=2 (w<=768, 6 N-blocks) uses uniform sk=2 from rows>=2 (-0.94/-0.44 ms routed GPU, row-count-invariant for all verify widths).
+         const g_sk_cut: usize = if (is_mul1) 2 else 9;
+         const g_sk: u32 = if (e.gateup_sk_env != 0 and e.gateup_sk_env <= plan_g_sk and d % (16 * e.gateup_sk_env * 4) == 0)
+             e.gateup_sk_env
++        else if (rows >= g_sk_cut and is_mul1 and w <= 768 and 2 <= plan_g_sk and d % (16 * 2 * 4) == 0)
++            2
+         else if (rows >= g_sk_cut and d % (16 * 4) == 0)
+             1
+         else
+diff --git a/zig/src/families/glm/cuda_copy_policy.zig b/zig/src/families/glm/cuda_copy_policy.zig
+index 2ea50a9..87a86b6 100644
+--- a/zig/src/families/glm/cuda_copy_policy.zig
++++ b/zig/src/families/glm/cuda_copy_policy.zig
+@@ -21,14 +21,14 @@ pub const shared_costs_tp1_mul1 = piecewiseCostTable(engine.shared_rows, 58.7, 8
+ pub const shared_costs_tp1_mul1_s2 = costTable(engine.shared_rows, 47.7, 6.65);
+ pub const shared_costs_tp1_mul1_s3 = costTable(engine.shared_rows, 53.7, 6.22);
+ pub const shared_costs_tp1_mul1_s4 = costTable(engine.shared_rows, 58.7, 6.04);
+-/// On two GB10s (TP=2, EXL3 2.5bpw mul1 + native 5/6-bit EXL3 dense + BF16 head, patches 0074-0075):
+-/// Measured TF_GLM_PROF=1 + DFlash2 (~3.8 ms):
+-/// C=1: 37.5 + 3.90*(w-1); shared: S=2 41.0 + 3.75*(R-1), S=3 44.5 + 3.50*(R-1), S>=4 48.0 + 3.30*(R-1).
+-pub const window_costs_tp2_mul1 = costTable(@import("cuda_forward.zig").window_rows, 37.5, 3.90);
+-pub const shared_costs_tp2_mul1 = piecewiseCostTable(engine.shared_rows, 48.0, 8, 3.50, 3.30);
+-pub const shared_costs_tp2_mul1_s2 = costTable(engine.shared_rows, 41.0, 3.75);
+-pub const shared_costs_tp2_mul1_s3 = costTable(engine.shared_rows, 44.5, 3.50);
+-pub const shared_costs_tp2_mul1_s4 = costTable(engine.shared_rows, 48.0, 3.30);
++/// On two GB10s (TP=2, EXL3 2.5bpw mul1 + sharded native 5/6-bit EXL3 dense/head, patches 0078-0080):
++/// Measured TF_GLM_PROF=1 (verify 2 = 30.63 ms, verify 3 = 34.06 ms) + DFlash2 (3.80/4.11/4.82 ms):
++/// C=1: 31.2 + 3.25*(w-1); shared: S=2 34.5 + 3.10*(R-1), S=3 37.5 + 3.05*(R-1), S>=4 41.5 + 2.95*(R-1).
++pub const window_costs_tp2_mul1 = costTable(@import("cuda_forward.zig").window_rows, 31.2, 3.25);
++pub const shared_costs_tp2_mul1 = piecewiseCostTable(engine.shared_rows, 41.5, 8, 3.05, 2.95);
++pub const shared_costs_tp2_mul1_s2 = costTable(engine.shared_rows, 34.5, 3.10);
++pub const shared_costs_tp2_mul1_s3 = costTable(engine.shared_rows, 37.5, 3.05);
++pub const shared_costs_tp2_mul1_s4 = costTable(engine.shared_rows, 41.5, 2.95);
+ 
+ fn costTable(comptime n: usize, comptime one: f64, comptime row: f64) [n]lanes.config.Cost {
+     var c: [n]lanes.config.Cost = undefined;
+diff --git a/zig/src/families/glm/cuda_lanes.zig b/zig/src/families/glm/cuda_lanes.zig
+index 168d95a..7b1e6ce 100644
+--- a/zig/src/families/glm/cuda_lanes.zig
++++ b/zig/src/families/glm/cuda_lanes.zig
+@@ -110,7 +110,7 @@ fn allocLambdaOn() bool {
+         return .{
+             .fixed_draft_block = block,
+             .global_lambda = block and (tp1 or tp2_mul1) and allocLambdaOn(),
+-            .lambda_ms_seed = if (block and tp1 and mul1_native) .{ 1.0, 60.2, 84.0, 103.0, 121.5, 134.0, 146.0, 158.0 } else if (block and tp2_mul1) .{ 1.0, 47.0, 62.0, 76.0, 90.0, 102.0, 114.0, 126.0 } else null,
++            .lambda_ms_seed = if (block and tp1 and mul1_native) .{ 1.0, 60.2, 84.0, 103.0, 121.5, 134.0, 146.0, 158.0 } else if (block and tp2_mul1) .{ 1.0, 36.5, 49.0, 59.5, 69.5, 79.5, 89.5, 99.5 } else null,
+             .allocate_shared_drafts = drafting and !block, // cut chances would price a block's stream at none
+             .exact_width = if (drafting) max_rows else 1,
+             .first_copy_rows = 4, // a first copy starts narrow; it grows as its tokens land

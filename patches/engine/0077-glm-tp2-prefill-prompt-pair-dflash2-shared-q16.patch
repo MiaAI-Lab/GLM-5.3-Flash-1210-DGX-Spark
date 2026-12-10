@@ -1,0 +1,219 @@
+From 12396ce00a4e02553a0f8278f7de7e58f99eeac8 Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 01:56:07 +0200
+Subject: [PATCH] glm: enable TP>=2 TF_GLM_PROMPT_PAIR with DFlash2 + Q16
+ shared-in-ffn + skip_finish
+
+---
+ zig/src/families/glm/cuda_forward.zig      | 16 +++++++++++--
+ zig/src/families/glm/cuda_forward_pair.zig | 27 +++++++++++++++++++---
+ zig/src/families/glm/cuda_moe.zig          |  9 ++++++++
+ zig/src/families/glm/cuda_prompt_pair.zig  | 23 ++++++++++++++----
+ 4 files changed, 65 insertions(+), 10 deletions(-)
+
+diff --git a/zig/src/families/glm/cuda_forward.zig b/zig/src/families/glm/cuda_forward.zig
+index 7559a31..3789d94 100644
+--- a/zig/src/families/glm/cuda_forward.zig
++++ b/zig/src/families/glm/cuda_forward.zig
+@@ -195,6 +195,7 @@ pub const Forward = struct {
+     l2pf: ?*const l2pf_mod.L2pf = null, // TF_GLM_L2PF: a decode window's sites read their next weights into L2
+     kv: ?*const kv_attn.Ctx = null, // TF_GLM_KV_SHARD: owner-computed attention's exchange room (null: unsharded)
+     skip_finish: bool = false, // non-final prefill chunk with no prompt_logprobs/MTP: skip streamMean + final norm + head
++    shared_in_ffn: bool = false, // pairBody: write shared_down directly into Q16 s.ey before atomic routed MoE (skips memset + s.sy)
+ 
+     /// TF_GLM_L2PF on this forward: a decode window of this process's one rank (a prompt chunk reads at full rate).
+     pub fn prefetch(f: *const Forward) ?*const l2pf_mod.L2pf {
+@@ -380,6 +381,10 @@ pub fn exl3AtomicSyOn() bool {
+         return prefill and rows >= 128 and l.ffn == .moe and moe.canAtomicSy(l.ffn.moe) and exl3AtomicSyOn();
+     }
+ 
++    fn useSharedInFfn(f: *const Forward, l: weights.Layer, rows: usize, prefill: bool) bool {
++        return f.shared_in_ffn and usePiecedAtomicSy(l, rows, prefill) and moe.canSharedToEyI32(f.moeKernels(), l.ffn.moe, rows);
++    }
++
+     fn ffnOut(f: *const Forward, r: Rank, l: weights.Layer, rows: usize, out: ?u64, wide: bool) !void {
+         const stamp = prof_mod.span(f.prof, f.stream, .ffn);
+         defer stamp.end();
+@@ -392,7 +397,12 @@ pub fn exl3AtomicSyOn() bool {
+             },
+             .moe => |m| {
+                 if (out == null and usePiecedAtomicSy(l, rows, b.prefill)) {
+-                    try moe.bodyAtomicSy(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, rows, true);
++                    if (f.useSharedInFfn(l, rows, b.prefill)) {
++                        try moe.fillSharedToEyI32(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, 0, rows);
++                        try moe.bodyAtomicSy(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, rows, false);
++                    } else {
++                        try moe.bodyAtomicSy(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, rows, true);
++                    }
+                     return;
+                 }
+                 try moe.body(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, rows, b.prefill);
+@@ -424,7 +434,9 @@ pub fn exl3AtomicSyOn() bool {
+             },
+             .ffn => switch (l.ffn) {
+                 .dense => |m| try mlp.fill(f.mlpKernels(), f.stream, m, b.dense, lo, hi, b.prefill, out),
+-                .moe => |m| if (usePiecedAtomicSy(l, total_rows, b.prefill))
++                .moe => |m| if (f.useSharedInFfn(l, total_rows, b.prefill))
++                    try moe.fillAtomicEyOnly(f.moeKernels(), f.stream, m, b.moe, lo, hi, out)
++                else if (usePiecedAtomicSy(l, total_rows, b.prefill))
+                     try moe.fillAtomic(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, lo, hi, out)
+                 else
+                     try moe.fill(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, lo, hi, b.prefill, out),
+diff --git a/zig/src/families/glm/cuda_forward_pair.zig b/zig/src/families/glm/cuda_forward_pair.zig
+index f7b1e2e..68e51b0 100644
+--- a/zig/src/families/glm/cuda_forward_pair.zig
++++ b/zig/src/families/glm/cuda_forward_pair.zig
+@@ -1,6 +1,7 @@
+ //! A paired prompt step's pass (TF_GLM_PROMPT_PAIR): two chunks site by site, each one's exchanges under the other's.
+ const glue = @import("cuda_glue.zig");
+ const latent = @import("cuda_latent.zig");
++const taps_mod = @import("cuda_taps.zig");
+ const fw = @import("cuda_forward.zig");
+ const pieces = @import("cuda_forward_pieces.zig");
+ const Forward = fw.Forward;
+@@ -16,7 +17,7 @@ pub fn pairBody(a: *const Forward, b: *const Forward, ra: usize, rb: usize) !voi
+     var cuts: [2][fw.max_pieces][2]usize = undefined;
+     var n: [2]usize = undefined;
+     for (two, rows, 0..) |f, R, i| {
+-        if (f.pieces == null or f.prof != null or f.taps != null) return error.BadPair;
++        if (f.pieces == null or f.prof != null or (i == 0 and f.taps != null)) return error.BadPair;
+         const c = &f.ranks[0].w.config;
+         for (f.ranks) |r| {
+             if (r.segs.len > 0 or !r.b.prefill or R == 0 or R > r.b.rows) return error.BadPair;
+@@ -50,7 +51,8 @@ pub fn pairBody(a: *const Forward, b: *const Forward, ra: usize, rb: usize) !voi
+     }
+     for (two, rows, 0..) |f, R, i| {
+         try awaitShared(f, f.pieces.?, n[i]);
+-        try f.finish(R);
++        if (f.taps) |t| try pieces.shareTaps(f, t, cuts[i][0..n[i]]);
++        if (!f.skip_finish) try f.finish(R);
+     }
+ }
+ 
+@@ -75,8 +77,27 @@ fn exchangeGlue(f: *const Forward, p: *const Pieces, j: usize, site: Site, cut:
+                 const mine = share(n, world, r.w.share.rank);
+                 try g.glueRows(r, j, site, lo + mine[0], lo + mine[1], room(r, lo));
+             }
++            if (site == .ffn) if (f.taps) |t| if (taps_mod.slot(j) != null) {
++                const r = f.ranks[0];
++                if (f.exchange == .nccl) {
++                    const mine = share(n, world, r.w.share.rank);
++                    try t.at(p.side, j, r.b.x, lo + mine[0], mine[1] - mine[0]);
++                } else {
++                    const row = r.w.config.hc * r.w.config.hidden * 2;
++                    for (f.ranks) |from| if (from.w.share.rank != r.w.share.rank) {
++                        const mine = share(n, world, from.w.share.rank);
++                        try f.copy(p.side, r.b.x + (lo + mine[0]) * row, from.b.x + (lo + mine[0]) * row, (mine[1] - mine[0]) * row);
++                    };
++                    try t.at(p.side, j, r.b.x, lo, n);
++                }
++            };
+             try pieces.shareGlued(f, p, lo, n, last);
+-        } else for (f.ranks) |r| try g.glueRows(r, j, site, lo, piece[1], room(r, lo));
++        } else {
++            for (f.ranks) |r| try g.glueRows(r, j, site, lo, piece[1], room(r, lo));
++            if (site == .ffn) if (f.taps) |t| if (taps_mod.slot(j) != null) {
++                try t.at(p.side, j, f.ranks[0].b.x, lo, n);
++            };
++        }
+         try p.shared[q].record(p.side);
+     }
+ }
+diff --git a/zig/src/families/glm/cuda_moe.zig b/zig/src/families/glm/cuda_moe.zig
+index c4a38a0..d885414 100644
+--- a/zig/src/families/glm/cuda_moe.zig
++++ b/zig/src/families/glm/cuda_moe.zig
+@@ -140,3 +140,12 @@ pub fn fillAtomic(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64,
+     const n = hi - lo;
+     try glue.combineShared(k.set, stream, s.ey + lo * d * 4, true, s.sy + lo * d * 4, s.wts, out, n, d, 0);
+ }
++
++/// moe_block's fill of rows lo..hi when fillSharedToEyI32 + bodyAtomicSy already accumulated both into s.ey[rows, D] Q16 int32.
++pub fn fillAtomicEyOnly(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, lo: usize, hi: usize, out: u64) !void {
++    const stamp = prof_mod.span(k.prof, stream, .shared_expert);
++    defer stamp.end();
++    const d = l.routed.dims;
++    const n = hi - lo;
++    try glue.combineShared(k.set, stream, s.ey + lo * d * 4, true, 0, s.wts, out, n, d, 0);
++}
+diff --git a/zig/src/families/glm/cuda_prompt_pair.zig b/zig/src/families/glm/cuda_prompt_pair.zig
+index bf895cd..9ea3861 100644
+--- a/zig/src/families/glm/cuda_prompt_pair.zig
++++ b/zig/src/families/glm/cuda_prompt_pair.zig
+@@ -2,6 +2,7 @@
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const fw = @import("cuda_forward.zig");
++const dflash = @import("dflash.zig");
+ const weights = @import("cuda_weights.zig");
+ const snapshots = @import("cuda_snapshots.zig");
+ const engine = @import("cuda_engine.zig");
+@@ -58,12 +59,14 @@ pub fn piecesOf(e: *const Engine, b: *const fw.Buffers) ?*const fw.Pieces {
+     return if (b == &p.bp) &p.pieces else null;
+ }
+ 
+-/// Rank 0's choice for the step at `start` (the others take the ids it sends); not with a drafter, prompt rows or prof.
++/// Rank 0's choice for the step at `start` (the others take the ids it sends); not with prompt rows, kv_shard or prof.
++/// With DFlash2, chunk `a` must finish at or before `len -| dflash.WIN` (no taps needed for `a`; `b` taps into `taps_prefill`).
+ pub fn pairedAt(e: *const Engine, start: usize, len: usize, from: ?engine.Resume, marks: ?engine.Marks) bool {
+-    if (e.pair == null or !e.settings.pair or e.drafter != null or e.prompt_logprobs != null or e.prompt_profs[3] != null) return false;
++    if (e.pair == null or !e.settings.pair or e.settings.kv_shard.on or e.prompt_logprobs != null or e.prompt_profs[3] != null) return false;
+     if (e.cur.cuts.items.len > 0) return false; // a paired step would step over a request start
+     if (e.pieces.count == 1 and !e.settings.split) return false; // run takes such a chunk whole
+     if (!takesTwo(start, len, e.share.world, if (marks) |m| m.at else &.{})) return false;
++    if (e.drafter != null and start + fw.prefill_rows > len -| @as(usize, @intCast(dflash.WIN))) return false;
+     // a resumed step restores its kept state, and the rings' base, after this choice
+     const base = if (from) |r| (e.snaps.get(r.id) orelse return false).bases[0] else e.cur.st.base;
+     return ringsAgree(base, e.cur.st.ring_rows, start, @min(len - start - fw.prefill_rows, fw.prefill_rows));
+@@ -75,7 +78,8 @@ pub fn prefill(e: *Engine, part: []const u32, start: usize, len: usize, cancel:
+     if (len <= start + ra) return error.BadChunk;
+     const rb: usize = @min(len - start - ra, fw.prefill_rows);
+     const pair = if (e.pair) |*p| p else return error.BadChunk;
+-    if (rb < e.share.world or part.len != @min(len - start, ra + rb + 1) or e.drafter != null or e.prompt_logprobs != null) return error.BadChunk;
++    const keep_from = len -| @as(usize, @intCast(dflash.WIN));
++    if (rb < e.share.world or part.len != @min(len - start, ra + rb + 1) or (e.drafter != null and start + ra > keep_from) or e.prompt_logprobs != null) return error.BadChunk;
+     if (!ringsAgree(e.cur.st.base, e.cur.st.ring_rows, start, rb)) return error.BadChunk; // pairedAt's rule, every rank
+     if (marks) |m| if (start > 0 and std.mem.indexOfScalar(u32, m.at, @intCast(start)) != null) m.call(m.ctx, @intCast(start));
+     e.gate(cancel) catch |err| {
+@@ -88,6 +92,14 @@ pub fn prefill(e: *Engine, part: []const u32, start: usize, len: usize, cancel:
+     var fb = e.view(&pair.bp, &two);
+     fa.prof = null;
+     fb.prof = null;
++    fa.taps = null;
++    if (start + ra + rb <= keep_from) fb.taps = null;
++    const last = start + ra + rb == len;
++    const need_mtp = e.mtp and e.w.mtp != null;
++    fa.skip_finish = e.prompt_logprobs == null and !need_mtp;
++    fb.skip_finish = !last and e.prompt_logprobs == null and !need_mtp;
++    fa.shared_in_ffn = true;
++    fb.shared_in_ffn = true;
+     fa.index_split = split; // the step's choice (TF_GLM_INDEX_SPLIT) for both chunks
+     fb.index_split = split;
+     const st = &e.cur.st;
+@@ -104,12 +116,13 @@ pub fn prefill(e: *Engine, part: []const u32, start: usize, len: usize, cancel:
+     try fw.Forward.pairBody(&fa, &fb, ra, rb);
+     pair.steps += 1;
+     e.index_splits += @intFromBool(split);
++    if (e.drafter) |dr| try dr.prompt(e, e.slot, start + ra, rb, len);
+     try mtpRows(e, &fa, ids[1 .. ra + 1], e.bp.fnormed);
+     try fa.commit(ra);
+     st.pending = rb;
+     st.prompt = true;
+     var first: ?u32 = null;
+-    if (start + ra + rb == len) {
++    if (last) {
+         var t: [1]u32 = undefined;
+         try e.draw(pair.bp.logits, 1, len, 0, &t);
+         first = t[0];
+@@ -122,7 +135,7 @@ pub fn prefill(e: *Engine, part: []const u32, start: usize, len: usize, cancel:
+ 
+ /// decode._absorb_rows of a chunk: the MTP head over its next ids `nxt` on its final-norm rows `hidden`.
+ fn mtpRows(e: *Engine, f: *fw.Forward, nxt: []const i32, hidden: u64) !void {
+-    if (!e.mtp or nxt.len == 0) return;
++    if (!e.mtp or e.w.mtp == null or nxt.len == 0) return;
+     try f.mtp(nxt, &.{hidden});
+     try e.cur.st.setMtpLen(e.stream, e.cur.st.mtp_len + nxt.len);
+ }
+-- 
+2.43.0
+

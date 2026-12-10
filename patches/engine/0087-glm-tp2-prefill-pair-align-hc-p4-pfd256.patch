@@ -1,0 +1,274 @@
+diff --git a/zig/kernels/cuda/glm_glue_hc.cuh b/zig/kernels/cuda/glm_glue_hc.cuh
+index 64a50df..b5b0228 100644
+--- a/zig/kernels/cuda/glm_glue_hc.cuh
++++ b/zig/kernels/cuda/glm_glue_hc.cuh
+@@ -550,8 +550,11 @@ __device__ __forceinline__ void hc_post_partial_r16_mma_body(
+   const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
+   const int64_t wide = S * d;
+   const int q_t = t >> 4, c_t = t & 15;
+-  __shared__ __align__(16) __nv_bfloat16 x_tile[S][R][128];
+-  __shared__ __align__(16) __nv_bfloat16 w_tile[24][128];
++  __shared__ __align__(16) union {
++    __nv_bfloat16 x_tile[S][R][128];
++    float red_out[S][R][24];
++  } su;
++  __shared__ __align__(16) __nv_bfloat16 w_tile[S][24][128];
+   float ss_acc[S] = {};
+   const int ws = warp >> 1, wk = warp & 1;
+   float acc[3][4] = {};
+@@ -653,53 +656,50 @@ __device__ __forceinline__ void hc_post_partial_r16_mma_body(
+           ss_acc[s] = __fmaf_rn(f, f, ss_acc[s]);
+         }
+         *reinterpret_cast<uint4*>(xout + r * wide + s * d + c) = ou;
+-        *reinterpret_cast<uint4*>(x_tile[s][q_t] + ((c_t ^ (q_t & 7)) * 8)) = ou;
++        *reinterpret_cast<uint4*>(su.x_tile[s][q_t] + ((c_t ^ (q_t & 7)) * 8)) = ou;
+       }
+     } else {
+       uint4 z = make_uint4(0, 0, 0, 0);
+ #pragma unroll
+       for (int s = 0; s < S; ++s)
+-        *reinterpret_cast<uint4*>(x_tile[s][q_t] + ((c_t ^ (q_t & 7)) * 8)) = z;
++        *reinterpret_cast<uint4*>(su.x_tile[s][q_t] + ((c_t ^ (q_t & 7)) * 8)) = z;
+     }
+-    __syncthreads();
+-    for (int s = 0; s < S; ++s) {
+-      const int64_t b = s * 4 + by;
++    {
++      const int64_t b = ws * 4 + by;
+       const int64_t base = b * KB + step * 128;
+-      {
+-        const int wr = t >> 4, wc = t & 15;
+-        *reinterpret_cast<uint4*>(w_tile[wr] + ((wc ^ (wr & 7)) * 8)) =
++      const int lt = t & 63;
++      const int wr0 = lt >> 4, wc = lt & 15;
++#pragma unroll
++      for (int i = 0; i < 6; ++i) {
++        const int wr = i * 4 + wr0;
++        *reinterpret_cast<uint4*>(w_tile[ws][wr] + ((wc ^ (wr & 7)) * 8)) =
+             __ldg(reinterpret_cast<const uint4*>(fn + static_cast<int64_t>(wr) * wide + base + wc * 8));
+-        if (t < 128) {
+-          const int wr2 = 16 + (t >> 4);
+-          *reinterpret_cast<uint4*>(w_tile[wr2] + ((wc ^ (wr2 & 7)) * 8)) =
+-              __ldg(reinterpret_cast<const uint4*>(fn + static_cast<int64_t>(wr2) * wide + base + wc * 8));
+-        }
+       }
+-      __syncthreads();
+-      if (ws == s) {
+-        const int k0 = wk * 64;
+-#pragma unroll
+-        for (int kk = 0; kk < 64; kk += 16) {
+-          const int row_a = lane & 15;
+-          const int ch_a = ((k0 + kk) >> 3) + (lane >> 4);
+-          uint32_t a[4];
+-          unsigned addr_a = static_cast<unsigned>(__cvta_generic_to_shared(&x_tile[s][row_a][(ch_a ^ (row_a & 7)) * 8]));
+-          asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+-                       : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3]) : "r"(addr_a));
+-#pragma unroll
+-          for (int nt = 0; nt < 3; ++nt) {
+-            const int row_b = nt * 8 + (lane & 7);
+-            const int ch_b = ((k0 + kk) >> 3) + ((lane >> 3) & 1);
+-            uint32_t b2[2];
+-            unsigned addr_b = static_cast<unsigned>(__cvta_generic_to_shared(&w_tile[row_b][(ch_b ^ (row_b & 7)) * 8]));
+-            asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+-                         : "=r"(b2[0]), "=r"(b2[1]) : "r"(addr_b));
+-            hc_mma16816_bf16(acc[nt], a, b2);
+-          }
++    }
++    __syncthreads();
++    {
++      const int k0 = wk * 64;
++#pragma unroll
++      for (int kk = 0; kk < 64; kk += 16) {
++        const int row_a = lane & 15;
++        const int ch_a = ((k0 + kk) >> 3) + (lane >> 4);
++        uint32_t a[4];
++        unsigned addr_a = static_cast<unsigned>(__cvta_generic_to_shared(&su.x_tile[ws][row_a][(ch_a ^ (row_a & 7)) * 8]));
++        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
++                     : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3]) : "r"(addr_a));
++#pragma unroll
++        for (int nt = 0; nt < 3; ++nt) {
++          const int row_b = nt * 8 + (lane & 7);
++          const int ch_b = ((k0 + kk) >> 3) + ((lane >> 3) & 1);
++          uint32_t b2[2];
++          unsigned addr_b = static_cast<unsigned>(__cvta_generic_to_shared(&w_tile[ws][row_b][(ch_b ^ (row_b & 7)) * 8]));
++          asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
++                       : "=r"(b2[0]), "=r"(b2[1]) : "r"(addr_b));
++          hc_mma16816_bf16(acc[nt], a, b2);
+         }
+       }
+-      __syncthreads();
+     }
++    __syncthreads();
+   }
+   for (int s = 0; s < S; ++s) {
+     float v = ss_acc[s];
+@@ -708,15 +708,14 @@ __device__ __forceinline__ void hc_post_partial_r16_mma_body(
+       part[((r0 + q_t) * NB + s * 4 + by) * 32 + 24] = v;
+     }
+   }
+-  __shared__ float red_out[S][R][24];
+   const int g = lane >> 2, qt = lane & 3;
+   if (wk == 1) {
+ #pragma unroll
+     for (int nt = 0; nt < 3; ++nt) {
+-      red_out[ws][g][nt * 8 + qt * 2] = acc[nt][0];
+-      red_out[ws][g][nt * 8 + qt * 2 + 1] = acc[nt][1];
+-      red_out[ws][g + 8][nt * 8 + qt * 2] = acc[nt][2];
+-      red_out[ws][g + 8][nt * 8 + qt * 2 + 1] = acc[nt][3];
++      su.red_out[ws][g][nt * 8 + qt * 2] = acc[nt][0];
++      su.red_out[ws][g][nt * 8 + qt * 2 + 1] = acc[nt][1];
++      su.red_out[ws][g + 8][nt * 8 + qt * 2] = acc[nt][2];
++      su.red_out[ws][g + 8][nt * 8 + qt * 2 + 1] = acc[nt][3];
+     }
+   }
+   __syncthreads();
+@@ -726,13 +725,13 @@ __device__ __forceinline__ void hc_post_partial_r16_mma_body(
+     for (int nt = 0; nt < 3; ++nt) {
+       if (r0 + g < rows) {
+         float* o0 = part + ((r0 + g) * NB + b) * 32;
+-        o0[nt * 8 + qt * 2] = acc[nt][0] + red_out[ws][g][nt * 8 + qt * 2];
+-        o0[nt * 8 + qt * 2 + 1] = acc[nt][1] + red_out[ws][g][nt * 8 + qt * 2 + 1];
++        o0[nt * 8 + qt * 2] = acc[nt][0] + su.red_out[ws][g][nt * 8 + qt * 2];
++        o0[nt * 8 + qt * 2 + 1] = acc[nt][1] + su.red_out[ws][g][nt * 8 + qt * 2 + 1];
+       }
+       if (r0 + g + 8 < rows) {
+         float* o1 = part + ((r0 + g + 8) * NB + b) * 32;
+-        o1[nt * 8 + qt * 2] = acc[nt][2] + red_out[ws][g + 8][nt * 8 + qt * 2];
+-        o1[nt * 8 + qt * 2 + 1] = acc[nt][3] + red_out[ws][g + 8][nt * 8 + qt * 2 + 1];
++        o1[nt * 8 + qt * 2] = acc[nt][2] + su.red_out[ws][g + 8][nt * 8 + qt * 2];
++        o1[nt * 8 + qt * 2 + 1] = acc[nt][3] + su.red_out[ws][g + 8][nt * 8 + qt * 2 + 1];
+       }
+     }
+   }
+diff --git a/zig/src/core/prompt_interior.zig b/zig/src/core/prompt_interior.zig
+index b20bb4f..92a519e 100644
+--- a/zig/src/core/prompt_interior.zig
++++ b/zig/src/core/prompt_interior.zig
+@@ -14,8 +14,9 @@ pub fn cut(r: pc.Rules, len: usize, from: u32, end: u32, user: u32, starts: []co
+     if (user == 0 or end > len or end <= user or end - user < MIN_MESSAGE_TOKENS) return 0;
+     const limit = end -| QUESTION_TOKENS -| r.lookahead;
+     var at: u32 = 0;
++    const igrid = if (r.interior_grid > 0) r.interior_grid else r.grid;
+     if (r.planned) {
+-        at = if (starts.len == 0 and r.grid > 0) limit - limit % r.grid else cuts.floorStart(starts, limit);
++        at = if (starts.len == 0 and igrid > 0) limit - limit % igrid else cuts.floorStart(starts, limit);
+     } else if (!r.chunk_marks) {
+         // A tap bank can keep marks without splitting. Request starts end chunks in both bank and fallback paths.
+         at = if (r.chunk_starts) cuts.floorStart(starts, limit) else 0;
+diff --git a/zig/src/core/prompt_rules.zig b/zig/src/core/prompt_rules.zig
+index e999872..00bc764 100644
+--- a/zig/src/core/prompt_rules.zig
++++ b/zig/src/core/prompt_rules.zig
+@@ -6,6 +6,8 @@ pub const Rules = struct {
+     planned: bool = false,
+     /// A planned family's own zero-anchored chunk rows, its starts when a request names none (0: none).
+     grid: u32 = 0,
++    /// Optional coarser grid for prompt_interior checkpoints (0: use `grid`). Keeps TP=2 pair4096 boundaries intact.
++    interior_grid: u32 = 0,
+     /// A mark other than the history's is kept only this far from every other mark and the resume point.
+     min_gap: u32 = 256,
+     /// Shorter prompts keep only the history's mark, at a chunk end (`chunk`); a planned family's marks add no call.
+diff --git a/zig/src/cuda/exl3.zig b/zig/src/cuda/exl3.zig
+index cb07ffe..6a58ea1 100644
+--- a/zig/src/cuda/exl3.zig
++++ b/zig/src/cuda/exl3.zig
+@@ -600,7 +600,7 @@ pub const Pfdense = struct {
+ 
+     fn launchPreRotFp8(p: *const Pfdense, s: Stream, w: Weight, m: usize, y: u64, out_type: c_int, o_stride: usize, x8: u64, xsc: u64, pdl: bool) !void {
+         if (!supports(w) or m == 0 or x8 == 0 or xsc == 0) return error.Exl3Shape;
+-        const use_256 = pfdFp8_256On() and w.k >= 4096 and ((m >= 3072 and w.n >= 4096) or (m >= 2048 and w.n >= 6144));
++        const use_256 = pfdFp8_256On() and w.k >= 4096 and ((m >= 3072 and w.n >= 1024) or (m >= 2048 and w.n >= 6144));
+         const fn_k = if (use_256)
+             (if (w.halves == 10) p.fn_fp8_256_k10 else p.fn_fp8_256_k12)
+         else
+diff --git a/zig/src/families/glm/cuda_native.zig b/zig/src/families/glm/cuda_native.zig
+index 4704b78..0c078c3 100644
+--- a/zig/src/families/glm/cuda_native.zig
++++ b/zig/src/families/glm/cuda_native.zig
+@@ -420,6 +420,19 @@ pub fn snap_min_bytes(ptr: *anyopaque) u64 {
+     return snap_bytes(ptr, snap_grid);
+ }
+ 
++/// Align optional prompt_interior marks to pair4096 (8192) on TP=2 so cold prefills don't split on odd 2048/4096 cuts.
++pub fn snap_interior_grid(target: *const engine.Engine) u32 {
++    if (std.c.getenv("TF_GLM_PAIR_MARK_ALIGN")) |v| {
++        if (v[0] == '0') return snap_grid;
++    }
++    if (target.pair != null and target.settings.pair and !target.settings.kv_shard.on and
++        target.bp.rows >= fw.solo_rows and target.cur.st.ring_rows >= fw.pair4096_rows)
++    {
++        return fw.pair4096_rows;
++    }
++    return snap_grid;
++}
++
+ /// Reserve every spare page inside the admitted cache budget before requests can enter either rank.
+ pub fn snap_ready(ptr: *engine.Engine, budget: u64) !u64 {
+     if (ptr.snap_setup) |s| try s.run(s.ptr, budget) else try ptr.prepareSnapshots(budget);
+diff --git a/zig/src/families/glm/cuda_prompt_pair.zig b/zig/src/families/glm/cuda_prompt_pair.zig
+index 75f2b64..5548e94 100644
+--- a/zig/src/families/glm/cuda_prompt_pair.zig
++++ b/zig/src/families/glm/cuda_prompt_pair.zig
+@@ -68,20 +68,23 @@ pub fn piecesOf(e: *const Engine, b: *const fw.Buffers) ?*const fw.Pieces {
+     return if (b == &p.bp) &p.pieces else null;
+ }
+ 
+-/// Balanced first-chunk size for a final pair4096 step with `rem = len - start` in `(solo_rows, pair4096_rows]`.
+-/// Keeps `ra` and `rb = rem - ra` balanced (128-aligned) while respecting `min_rows`, `world`, and `dflash.WIN`.
++/// Balanced first-chunk size for a final pair4096 step with `rem = len - start` in `[prefill_rows + 256, pair4096_rows]`.
++/// Keeps `ra` and `rb = rem - ra` balanced (128-aligned when possible) while respecting `world` and `dflash.WIN`.
+ fn tailPairRa(start: usize, len: usize, ra_max: usize, world: usize, has_drafter: bool) ?usize {
+     if (len <= start) return null;
+     const rem = len - start;
+-    if (rem <= ra_max or rem > 2 * ra_max) return null;
++    const min_ra_tail: usize = 256;
++    if (rem < fw.prefill_rows + min_ra_tail or rem > 2 * ra_max) return null;
+     const min_rb = @max(@max(min_rows, world), if (has_drafter) @as(usize, @intCast(dflash.WIN)) else 0);
+-    if (rem < min_rb + min_rows) return null;
++    if (rem < min_rb + min_ra_tail) return null;
+     const max_ra = @min(ra_max, rem - min_rb);
+-    const min_ra = @max(min_rows, rem -| ra_max);
++    const min_ra = @max(@max(min_ra_tail, world), rem -| ra_max);
+     if (min_ra > max_ra) return null;
+     const half_aligned = ((rem / 2) / 128) * 128;
+-    const ra = std.math.clamp(half_aligned, min_ra, max_ra);
+-    if (ra < min_rows or ra > ra_max or rem - ra < min_rb or rem - ra > ra_max) return null;
++    const clamped = std.math.clamp(half_aligned, min_ra, max_ra);
++    const aligned = (clamped / 128) * 128;
++    const ra = if (aligned >= min_ra) aligned else clamped;
++    if (ra < min_ra_tail or ra > ra_max or rem - ra < min_rb or rem - ra > ra_max) return null;
+     return ra;
+ }
+ 
+@@ -125,12 +128,14 @@ pub fn pairedAt(e: *const Engine, start: usize, len: usize, from: ?engine.Resume
+ 
+ /// Engine.prefillChunk of two chunks (`part`: both, then the next id): one pass, then each chunk's MTP rows and commit.
+ pub fn prefill(e: *Engine, part: []const u32, start: usize, len: usize, step_rows: usize, cancel: ?engine.Cancel, marks: ?engine.Marks, split: bool) !?u32 {
+-    const ra: usize = if (step_rows > fw.solo_rows)
++    const no_img = if (e.images) |v| v.rowCount() == 0 else true;
++    const use_tail = step_rows > fw.solo_rows or (no_img and len - start <= fw.solo_rows and e.bp.rows >= fw.solo_rows and e.cur.st.ring_rows >= fw.pair4096_rows);
++    const ra: usize = if (use_tail)
+         (tailPairRa(start, len, fw.solo_rows, e.share.world, e.drafter != null) orelse fw.solo_rows)
+     else
+         fw.prefill_rows;
+     if (len <= start + ra or ra > e.bp.rows) return error.BadChunk;
+-    const rb_max: usize = if (step_rows > fw.solo_rows) fw.solo_rows else fw.prefill_rows;
++    const rb_max: usize = if (use_tail) fw.solo_rows else fw.prefill_rows;
+     const rb: usize = @min(len - start - ra, rb_max);
+     const pair = if (e.pair) |*p| p else return error.BadChunk;
+     const keep_from = len -| @as(usize, @intCast(dflash.WIN));
+diff --git a/zig/src/native/cuda.zig b/zig/src/native/cuda.zig
+index cdd9407..9b2f3cd 100644
+--- a/zig/src/native/cuda.zig
++++ b/zig/src/native/cuda.zig
+@@ -399,7 +399,9 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
+         // rules and budget from the family's snap_* declarations (cuda_snaps.zig)
+         const image: ?*const pc.rows.Image = if (F == nemotron.native) &cuda_disk.image else if (comptime cuda_disk.keptDisk(F)) |K| &K.image else null;
+         const copies: pc.Snapshots = .{ .ptr = loaded.target, .vtable = &snaps.Snaps(F, image).vtable };
+-        store.* = pc.Store.init(gpa, copies, snaps.passRules(F, @import("cuda_startup.zig").rows(F, loaded)), if (@hasDecl(F, "snap_slots")) cache else try snaps.cacheBudget(F, loaded.target, cache));
++        var rules = snaps.passRules(F, @import("cuda_startup.zig").rows(F, loaded));
++        if (@hasDecl(F, "snap_interior_grid")) rules.interior_grid = F.snap_interior_grid(loaded.target);
++        store.* = pc.Store.init(gpa, copies, rules, if (@hasDecl(F, "snap_slots")) cache else try snaps.cacheBudget(F, loaded.target, cache));
+         errdefer {
+             const disk = store.disk;
+             store.deinit();

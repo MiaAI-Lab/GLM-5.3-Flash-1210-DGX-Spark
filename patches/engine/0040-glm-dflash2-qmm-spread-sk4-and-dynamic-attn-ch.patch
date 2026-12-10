@@ -1,0 +1,161 @@
+diff --git a/zig/kernels/cuda/glm_dflash.cu b/zig/kernels/cuda/glm_dflash.cu
+index 67cde4b..d41eeaf 100644
+--- a/zig/kernels/cuda/glm_dflash.cu
++++ b/zig/kernels/cuda/glm_dflash.cu
+@@ -225,11 +225,11 @@ extern "C" __global__ void __launch_bounds__(256) df_attn(const __nv_bfloat16* q
+     }
+ }
+ 
+-// df_attn split over CH key chunks (running max, sum, fp32 output), merged by df_attn_merge: not latency-bound.
++// df_attn split over nch (1..CH) key chunks (running max, sum, fp32 output), merged by df_attn_merge.
+ extern "C" __global__ void __launch_bounds__(256) df_attn_part(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ kb,
+         const __nv_bfloat16* __restrict__ vb, const uint64_t* __restrict__ rings, const long long* __restrict__ starts,
+         const long long* __restrict__ froms, int layer, float scale, float* __restrict__ pm, float* __restrict__ pl,
+-        float* __restrict__ pacc) {
++        float* __restrict__ pacc, int nch) {
+     glm_pdl::enter();
+     const int s = blockIdx.x, kh = blockIdx.y, c = blockIdx.z;
+     const int j = threadIdx.x >> 5, lane = threadIdx.x & 31;
+@@ -239,7 +239,7 @@ extern "C" __global__ void __launch_bounds__(256) df_attn_part(const __nv_bfloat
+     if (lo < froms[s]) lo = froms[s];
+     if (lo < 0) lo = 0;
+     const long long n_ctx = start > lo ? start - lo : 0;
+-    const long long T = n_ctx + BLOCK, L = (T + CH - 1) / CH;
++    const long long T = n_ctx + BLOCK, L = (T + nch - 1) / nch;
+     const long long n0 = (long long)c * L, n1 = n0 + L < T ? n0 + L : T;
+     float qv[4][4], m[4], l[4], acc[4][4];
+     for (int h = 0; h < 4; ++h) {
+@@ -299,14 +299,14 @@ extern "C" __global__ void __launch_bounds__(256) df_attn_part(const __nv_bfloat
+ // The chunks' partials of row r, head h into o[r][h] (bf16). grid (R, QH), 128 threads (a thread a dim).
+ // When gs != nullptr, also emits the two 64-channel group sums for head h (fusing df_gsum).
+ extern "C" __global__ void df_attn_merge(const float* __restrict__ pm, const float* __restrict__ pl, const float* __restrict__ pacc,
+-                                         __nv_bfloat16* __restrict__ o, float* __restrict__ gs) {
++                                         __nv_bfloat16* __restrict__ o, float* __restrict__ gs, int nch) {
+     glm_pdl::enter();
+     const int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
+     const long long base = ((long long)r * QH + h) * CH;
+     float m = -INFINITY;
+-    for (int c = 0; c < CH; ++c) m = fmaxf(m, pm[base + c]);
++    for (int c = 0; c < nch; ++c) m = fmaxf(m, pm[base + c]);
+     float l = 0.f, a = 0.f;
+-    for (int c = 0; c < CH; ++c) {
++    for (int c = 0; c < nch; ++c) {
+         const float w = __expf(pm[base + c] - m);
+         l += pl[base + c] * w;
+         a += pacc[(base + c) * HD + d] * w;
+diff --git a/zig/kernels/cuda/qmm_group.cu b/zig/kernels/cuda/qmm_group.cu
+index df1d1ff..c904ff6 100644
+--- a/zig/kernels/cuda/qmm_group.cu
++++ b/zig/kernels/cuda/qmm_group.cu
+@@ -331,12 +331,18 @@ __global__ void __launch_bounds__(WM * WN * 32) group_kernel(
+ template __global__ void tf_qmm_group::group_kernel<64, 16, 64, 1, 4, 8, false, false, false, false>(
+     const __nv_bfloat16* __restrict__, const float* __restrict__, const __grid_constant__ tf_qmm_group::Parts, int, int, int, int, int);
+ 
++// GB10 SPREAD=true parallel cluster reduction for DFlash2 (rows <= 16, bf16 out, STAGES=8 keeps full pipeline on l.gu/head).
++template __global__ void tf_qmm_group::group_kernel<64, 16, 64, 1, 4, 8, false, false, false, true>(
++    const __nv_bfloat16* __restrict__, const float* __restrict__, const __grid_constant__ tf_qmm_group::Parts, int, int, int, int, int);
++
+ template __global__ void tf_qmm_group::group_kernel<64, 16, 128, 1, 8, 4, false, false, false, false>(
+     const __nv_bfloat16* __restrict__, const float* __restrict__, const __grid_constant__ tf_qmm_group::Parts, int, int, int, int, int);
+ 
+ // Two independent m16 accumulators reuse each weight panel; K groups, fmas and slice sums keep the narrow order.
+ template __global__ void tf_qmm_group::group_kernel<64, 32, 64, 1, 4, 5, false, false, false, false>(
+     const __nv_bfloat16* __restrict__, const float* __restrict__, const __grid_constant__ tf_qmm_group::Parts, int, int, int, int, int);
++template __global__ void tf_qmm_group::group_kernel<64, 32, 64, 1, 4, 5, false, false, false, true>(
++    const __nv_bfloat16* __restrict__, const float* __restrict__, const __grid_constant__ tf_qmm_group::Parts, int, int, int, int, int);
+ 
+ // Four and eight m16 accumulators a weight panel for wide shared frames, in the same order a row.
+ template __global__ void tf_qmm_group::group_kernel<64, 64, 64, 1, 4, 4, false, false, false, false>(
+diff --git a/zig/src/families/glm/cuda_q4.zig b/zig/src/families/glm/cuda_q4.zig
+index 91d11d4..b779d02 100644
+--- a/zig/src/families/glm/cuda_q4.zig
++++ b/zig/src/families/glm/cuda_q4.zig
+@@ -4,8 +4,9 @@ const std = @import("std");
+ const cuda = @import("cuda");
+ 
+ /// qmm_group.cu's row-bucket instantiations (BM=16, 32, 64, 128, bf16 out), as zig/kernels/cuda exports them.
+-const group_symbol = "_ZN12tf_qmm_group12group_kernelILi64ELi16ELi64ELi1ELi4ELi8ELb0ELb0ELb0ELb0EEEvPK13__nv_bfloat16PKfNS_5PartsEiiiii";
+-const verify32_symbol = "_ZN12tf_qmm_group12group_kernelILi64ELi32ELi64ELi1ELi4ELi5ELb0ELb0ELb0ELb0EEEvPK13__nv_bfloat16PKfNS_5PartsEiiiii";
++/// BM=16 (STAGES=8) and BM=32 (STAGES=5) use SPREAD=true parallel cluster reduction on GB10.
++const group_symbol = "_ZN12tf_qmm_group12group_kernelILi64ELi16ELi64ELi1ELi4ELi8ELb0ELb0ELb0ELb1EEEvPK13__nv_bfloat16PKfNS_5PartsEiiiii";
++const verify32_symbol = "_ZN12tf_qmm_group12group_kernelILi64ELi32ELi64ELi1ELi4ELi5ELb0ELb0ELb0ELb1EEEvPK13__nv_bfloat16PKfNS_5PartsEiiiii";
+ const verify64_symbol = "_ZN12tf_qmm_group12group_kernelILi64ELi64ELi64ELi1ELi4ELi4ELb0ELb0ELb0ELb0EEEvPK13__nv_bfloat16PKfNS_5PartsEiiiii";
+ const verify128_symbol = "_ZN12tf_qmm_group12group_kernelILi64ELi128ELi64ELi1ELi4ELi3ELb0ELb0ELb0ELb0EEEvPK13__nv_bfloat16PKfNS_5PartsEiiiii";
+ const group_smem: u32 = 35328; // LaneTile<64, 16, 64, 1, 4, 8>::SMEM
+@@ -62,12 +63,12 @@ pub fn bytes(n: usize, k: usize) [3]usize {
+     return .{ p * k / 2, k / 64 * p * 2, k / 64 * p * 2 };
+ }
+ 
+-/// qmm.split_k: K slices fixed by the weight's shape, never by the row count.
++/// qmm.split_k: K slices fixed by the weight's shape (capped at 4 to avoid 8-CTA cluster stalls on GB10).
+ pub fn splitK(n: usize, k: usize) usize {
+     const tiles = (n + 63) / 64;
+     const groups = k / 64;
+     var sk: usize = 1;
+-    while (sk < 8 and tiles * sk < 192 and groups % (sk * 2) == 0 and groups / (sk * 2) >= 8) sk *= 2;
++    while (sk < 4 and tiles * sk < 192 and groups % (sk * 2) == 0 and groups / (sk * 2) >= 8) sk *= 2;
+     return sk;
+ }
+ 
+diff --git a/zig/src/families/glm/dflash.zig b/zig/src/families/glm/dflash.zig
+index d26204d..535e1f6 100644
+--- a/zig/src/families/glm/dflash.zig
++++ b/zig/src/families/glm/dflash.zig
+@@ -291,16 +291,21 @@ pub const Drafter = struct {
+         const active = @import("dflash_proposals.zig").active(reqs, &chosen);
+         if (active.len == 0) return;
+         const S = active.len;
++        var max_t: usize = BLOCK;
+         for (active, 0..) |q, i| {
+             const s = &dr.slots.items[q.slot];
+             dr.h_rings[i] = s.ring.?.ptr;
+             dr.h_starts[i] = q.pos;
+             dr.h_froms[i] = s.from;
++            const lo = @max(@as(i64, 0), @max(s.from, q.pos - @as(i64, WIN - 1)));
++            const n_ctx: usize = if (q.pos > lo) @intCast(q.pos - lo) else 0;
++            max_t = @max(max_t, n_ctx + BLOCK);
+             for (0..BLOCK) |t| {
+                 dr.h_ids[i * BLOCK + t] = @intCast(if (t == 0) q.anchor else MASK);
+                 dr.h_bpos[i * BLOCK + t] = @intCast(q.pos + @as(i64, @intCast(t)));
+             }
+         }
++        const nch: usize = std.math.clamp((max_t + 127) / 128, 1, CH);
+         const M = S * BLOCK;
+         try block.upload(dr, e, dr.ids, std.mem.sliceAsBytes(dr.h_ids[0..M]));
+         try block.upload(dr, e, dr.bpos, std.mem.sliceAsBytes(dr.h_bpos[0..M]));
+@@ -309,7 +314,7 @@ pub const Drafter = struct {
+         try block.upload(dr, e, dr.froms, std.mem.sliceAsBytes(dr.h_froms[0..S]));
+         const rank0 = active[0].out != null;
+         tm = try dr.mark(e, .{ tm, 1 });
+-        try block.pass(dr, e, S, rank0);
++        try block.pass(dr, e, S, rank0, nch);
+         tm = try dr.mark(e, .{ tm, 2 });
+         if (rank0) {
+             try e.stream.synchronize();
+diff --git a/zig/src/families/glm/dflash_block.zig b/zig/src/families/glm/dflash_block.zig
+index e5f6a9a..2d072fb 100644
+--- a/zig/src/families/glm/dflash_block.zig
++++ b/zig/src/families/glm/dflash_block.zig
+@@ -104,7 +104,7 @@ fn conv(dr: *const Drafter, e: anytype, z: u64, which: i32, base: u64, out: u64,
+ }
+ 
+ /// The block pass for `S` streams (tables uploaded): embed, 5 layers, norm, each rank's 16 best a row, gathered.
+-pub fn pass(dr: *Drafter, e: anytype, S: usize, rank0: bool) !void {
++pub fn pass(dr: *Drafter, e: anytype, S: usize, rank0: bool, nch: usize) !void {
+     const M = S * BLOCK;
+     try glue.embedB16(set(e), e.stream, dr.ids, e.w.embed, dr.x, M, D, 1);
+     for (dr.layers, 0..) |l, li| {
+@@ -133,10 +133,12 @@ pub fn pass(dr: *Drafter, e: anytype, S: usize, rank0: bool) !void {
+             a.add(@as(i32, @intCast(li)));
+             a.add(df.SCALE);
+             for ([_]u64{ dr.pm, dr.pl, dr.pacc }) |p| a.add(p);
+-            try go(dr.k.attn_part, .{ .x = @intCast(S), .y = 8, .z = df.CH }, 256, e, &a);
++            a.add(@as(i32, @intCast(nch)));
++            try go(dr.k.attn_part, .{ .x = @intCast(S), .y = 8, .z = @intCast(nch) }, 256, e, &a);
+             var b: cuda.Args = .{};
+             for ([_]u64{ dr.pm, dr.pl, dr.pacc, dr.att }) |p| b.add(p);
+             b.add(if (l.o == .q4) dr.gs else @as(u64, 0));
++            b.add(@as(i32, @intCast(nch)));
+             try go(dr.k.attn_merge, .{ .x = @intCast(M), .y = df.QH }, df.HD, e, &b);
+         }
+         try linGs(dr, e, dr.att, l.o, dr.a, M, false, l.o == .q4);

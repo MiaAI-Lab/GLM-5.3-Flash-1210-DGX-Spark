@@ -1,0 +1,742 @@
+diff --git a/zig/kernels/cuda/common/mla.cuh b/zig/kernels/cuda/common/mla.cuh
+index 32635c4..3aaff5f 100644
+--- a/zig/kernels/cuda/common/mla.cuh
++++ b/zig/kernels/cuda/common/mla.cuh
+@@ -134,7 +134,8 @@ __device__ void chunks_wide(const __nv_bfloat16* qa, const __nv_bfloat16* lc, co
+     for (int j = 0; j < 8; ++j)
+       for (int e = 0; e < 4; ++e) o[i][j][e] = 0.0f;
+   const int64_t end_k = sparse ? n : (limit + 1);
+-  const int tiles_live = live ? (int)((min(start + (int64_t)CH, end_k) - start + KT - 1) / KT) : 0;
++  const int64_t chunk_end = (sparse && blockIdx.z + 1 == gridDim.z) ? end_k : min(start + (int64_t)CH, end_k);
++  const int tiles_live = live ? (int)((chunk_end - start + KT - 1) / KT) : 0;
+   if (tiles_live > 0) {
+     for (int idx = t; idx < HB * (KW / 8); idx += blockDim.x) {
+       const int hd = idx / (KW / 8), u = idx % (KW / 8);
+@@ -352,7 +353,8 @@ __device__ void chunks_64_fp8_paged(const __nv_bfloat16* qa, const unsigned char
+ #pragma unroll
+       for (int e = 0; e < 4; ++e) o[i][j][e] = 0.0f;
+   const int64_t end_k = sparse ? n : (limit + 1);
+-  const int tiles_live = live ? (int)((min(start + (int64_t)CH, end_k) - start + KT64 - 1) / KT64) : 0;
++  const int64_t chunk_end = (sparse && blockIdx.z + 1 == gridDim.z) ? end_k : min(start + (int64_t)CH, end_k);
++  const int tiles_live = live ? (int)((chunk_end - start + KT64 - 1) / KT64) : 0;
+   if (tiles_live > 0) {
+     for (int idx = t; idx < HB * (KW / 8); idx += 512) {
+       const int hd = idx / (KW / 8), u = idx % (KW / 8);
+diff --git a/zig/kernels/cuda/exl3_grouped.cuh b/zig/kernels/cuda/exl3_grouped.cuh
+index 3103e84..0c57278 100644
+--- a/zig/kernels/cuda/exl3_grouped.cuh
++++ b/zig/kernels/cuda/exl3_grouped.cuh
+@@ -268,7 +268,16 @@ __device__ __forceinline__ void grouped_body(const ArgsT a, int u, int nblock, i
+         }
+     __syncthreads();
+     if constexpr (FUSE_DOWN) {
+-        // Fused down epilogue (sk==1, mat==0): sum across W warps, fwht128, scale by svh_d, write float4 directly to y_out!
++        // Fused down epilogue (sk==1, mat==0): sum across W warps, fwht128, scale by svh_d (hoisted), write float4 directly!
++        const int col = nt0 * 16 + lane * 4;
++        const uint2 sv2 = *reinterpret_cast<const uint2*>(a.svh_d + (size_t)e * a.n + col);
++        const half* sv = reinterpret_cast<const half*>(&sv2);
++        const float fsv[4] = {
++            __half2float(sv[0]),
++            __half2float(sv[1]),
++            __half2float(sv[2]),
++            __half2float(sv[3]),
++        };
+         for (int row = warp; row < RED_R; row += W) {
+             const int p = rows_sh[row];
+             if (p < 0) break;
+@@ -282,15 +291,9 @@ __device__ __forceinline__ void grouped_body(const ArgsT a, int u, int nblock, i
+             }
+             fwht128(v, lane);
+             const int rr = p / a.slots, s_idx = p % a.slots;
+-            const int col = nt0 * 16 + lane * 4;
+             float* dst = a.y_out + ((size_t)rr * a.y_slot_stride + s_idx) * a.n + col;
+-            const uint2 sv2 = *reinterpret_cast<const uint2*>(a.svh_d + (size_t)e * a.n + col);
+-            const half* sv = reinterpret_cast<const half*>(&sv2);
+             *reinterpret_cast<float4*>(dst) = make_float4(
+-                v[0] * HAD_SCALE * __half2float(sv[0]),
+-                v[1] * HAD_SCALE * __half2float(sv[1]),
+-                v[2] * HAD_SCALE * __half2float(sv[2]),
+-                v[3] * HAD_SCALE * __half2float(sv[3]));
++                v[0] * HAD_SCALE * fsv[0], v[1] * HAD_SCALE * fsv[1], v[2] * HAD_SCALE * fsv[2], v[3] * HAD_SCALE * fsv[3]);
+         }
+         if constexpr (MR == 16) {
+             if (has_hi) {
+@@ -299,9 +302,9 @@ __device__ __forceinline__ void grouped_body(const ArgsT a, int u, int nblock, i
+                 for (int i = 0; i < NT; ++i)
+ #pragma unroll
+                     for (int h = 0; h < 2; ++h) {
+-                        const int col = i * 16 + h * 8 + 2 * t;
+-                        red[warp][g][col] = acc[i][h][2];
+-                        red[warp][g][col + 1] = acc[i][h][3];
++                        const int col2 = i * 16 + h * 8 + 2 * t;
++                        red[warp][g][col2] = acc[i][h][2];
++                        red[warp][g][col2 + 1] = acc[i][h][3];
+                     }
+                 __syncthreads();
+                 for (int row = warp; row < RED_R; row += W) {
+@@ -317,14 +320,9 @@ __device__ __forceinline__ void grouped_body(const ArgsT a, int u, int nblock, i
+                     }
+                     fwht128(v, lane);
+                     const int rr = p / a.slots, s_idx = p % a.slots;
+-                    const int col = nt0 * 16 + lane * 4;
+                     float* dst = a.y_out + ((size_t)rr * a.y_slot_stride + s_idx) * a.n + col;
+-                    const half* sv = a.svh_d + (size_t)e * a.n + col;
+                     *reinterpret_cast<float4*>(dst) = make_float4(
+-                        v[0] * HAD_SCALE * __half2float(sv[0]),
+-                        v[1] * HAD_SCALE * __half2float(sv[1]),
+-                        v[2] * HAD_SCALE * __half2float(sv[2]),
+-                        v[3] * HAD_SCALE * __half2float(sv[3]));
++                        v[0] * fsv[0], v[1] * fsv[1], v[2] * fsv[2], v[3] * fsv[3]);
+                 }
+             }
+         }
+diff --git a/zig/kernels/cuda/exl3_prompt.cuh b/zig/kernels/cuda/exl3_prompt.cuh
+index 11f646c..85981e0 100644
+--- a/zig/kernels/cuda/exl3_prompt.cuh
++++ b/zig/kernels/cuda/exl3_prompt.cuh
+@@ -135,6 +135,20 @@ __device__ __forceinline__ void tmain(const half* __restrict__ X0, const half* _
+             if (w_live[u]) cp_async16(wdst + w_dst_off[u], w_src_base[u] + w_off, true);
+         }
+     };
++    // Hoist lane_start<K2> once per thread (constant across all chunks/kk/i).
++    int lword, loff;
++    lane_start<K2>(lane, lword, loff);
++    auto dec_tile = [&](const uint32_t* tile, uint32_t (&ai)[4]) {
++        uint32_t w[lane_words<K2>()];
++#pragma unroll
++        for (int ii = 0; ii < lane_words<K2>(); ++ii) {
++            const int idx = lword + ii;
++            w[ii] = tile[idx >= TW ? idx - TW : idx];
++        }
++        uint32_t b0[2], b1[2];
++        decode_lane<K2, CB_MCG>(w, lane, b0, b1);
++        ai[0] = b0[0]; ai[1] = b1[0]; ai[2] = b0[1]; ai[3] = b1[1];
++    };
+ #pragma unroll
+     for (int c = 0; c < TSTAGES_ - 1; ++c) {
+         if (c < chunks) load(c);
+@@ -148,29 +162,51 @@ __device__ __forceinline__ void tmain(const half* __restrict__ X0, const half* _
+         const half* base = stage + (size_t)(c % TSTAGES_) * SH;
+         const half* xs = base + (size_t)(XR == TPM ? 0 : mat) * TPM * TXS_;
+         const uint32_t* ws = reinterpret_cast<const uint32_t*>(base + (size_t)XR * TXS_);
++        if (nblocks == TPM / 16) {
+ #pragma unroll
+-        for (int kk = 0; kk < TKT_; ++kk) {
+-            uint32_t rx[TPM / 16][4];
++            for (int kk = 0; kk < TKT_; ++kk) {
++                uint32_t rx[TPM / 16][4];
+ #pragma unroll
+-            for (int jb = 0; jb < TPM / 16; ++jb) {
+-                if (jb < nblocks) {
++                for (int jb = 0; jb < TPM / 16; ++jb) {
+                     const int row = jb * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
+                     const int ch = kk * 2 + ((lane >> 3) & 1);
+                     const int sc = (TBK_ == 64) ? (ch ^ (row & 7)) : ch;
+                     ldmatrix4(rx[jb], xs + (size_t)row * TXS_ + sc * 8);
+                 }
++#pragma unroll
++                for (int i = 0; i < TMT; ++i) {
++                    uint32_t ai[4];
++                    dec_tile(ws + ((size_t)(warp * TMT + i) * TKT_ + kk) * TW, ai);
++#pragma unroll
++                    for (int jb = 0; jb < TPM / 16; ++jb) {
++                        qmm_frag::mma_f16(acc[i][2 * jb], ai, rx[jb][0], rx[jb][1]);
++                        qmm_frag::mma_f16(acc[i][2 * jb + 1], ai, rx[jb][2], rx[jb][3]);
++                    }
++                }
+             }
++        } else {
+ #pragma unroll
+-            for (int i = 0; i < TMT; ++i) {
+-                uint32_t b0[2], b1[2];
+-                decode_tile_p<K2>(ws + ((size_t)(warp * TMT + i) * TKT_ + kk) * TW, lane, b0, b1);
+-                const uint32_t ai[4] = {b0[0], b1[0], b0[1], b1[1]};
++            for (int kk = 0; kk < TKT_; ++kk) {
++                uint32_t rx[TPM / 16][4];
+ #pragma unroll
+                 for (int jb = 0; jb < TPM / 16; ++jb) {
+                     if (jb < nblocks) {
+-                        const uint32_t bl[2] = {rx[jb][0], rx[jb][1]}, bh[2] = {rx[jb][2], rx[jb][3]};
+-                        mma16816(acc[i][2 * jb], ai, bl);
+-                        mma16816(acc[i][2 * jb + 1], ai, bh);
++                        const int row = jb * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
++                        const int ch = kk * 2 + ((lane >> 3) & 1);
++                        const int sc = (TBK_ == 64) ? (ch ^ (row & 7)) : ch;
++                        ldmatrix4(rx[jb], xs + (size_t)row * TXS_ + sc * 8);
++                    }
++                }
++#pragma unroll
++                for (int i = 0; i < TMT; ++i) {
++                    uint32_t ai[4];
++                    dec_tile(ws + ((size_t)(warp * TMT + i) * TKT_ + kk) * TW, ai);
++#pragma unroll
++                    for (int jb = 0; jb < TPM / 16; ++jb) {
++                        if (jb < nblocks) {
++                            qmm_frag::mma_f16(acc[i][2 * jb], ai, rx[jb][0], rx[jb][1]);
++                            qmm_frag::mma_f16(acc[i][2 * jb + 1], ai, rx[jb][2], rx[jb][3]);
++                        }
+                     }
+                 }
+             }
+diff --git a/zig/kernels/cuda/experts.cu b/zig/kernels/cuda/experts.cu
+index 95c3dd8..d629d0a 100644
+--- a/zig/kernels/cuda/experts.cu
++++ b/zig/kernels/cuda/experts.cu
+@@ -208,7 +208,7 @@ __global__ void __launch_bounds__(PLAN_THREADS)
+   for (int p = tid; p < P; p += PLAN_THREADS) {
+     const int e = picks[p];
+     pk[p] = e;
+-    atomicAdd(&cnt[e], 1);
++    if (e >= 0 && e < E) atomicAdd(&cnt[e], 1);
+   }
+   __syncthreads();
+   const int o = place_items(tid < E ? cnt[tid] : 0, E, T, items, counts);
+@@ -216,6 +216,7 @@ __global__ void __launch_bounds__(PLAN_THREADS)
+   __syncthreads();
+   for (int p = tid; p < P; p += PLAN_THREADS) {
+     const int e = pk[p];
++    if (e < 0 || e >= E) continue;
+     int rank = 0;
+     for (int q = 0; q < p; ++q) rank += pk[q] == e;
+     members[off[e] + rank] = p;
+@@ -236,7 +237,7 @@ __global__ void __launch_bounds__(PLAN_THREADS)
+   for (int p = tid; p < P; p += PLAN_THREADS) {
+     const int e = picks[p];
+     pk[p] = e;
+-    atomicAdd(&cnt[e], 1);
++    if (e >= 0 && e < E) atomicAdd(&cnt[e], 1);
+   }
+   __syncthreads();
+   const int o = place_items(tid < E ? cnt[tid] : 0, E, T, items, counts);
+@@ -244,6 +245,7 @@ __global__ void __launch_bounds__(PLAN_THREADS)
+   __syncthreads();
+   for (int p = tid; p < P; p += PLAN_THREADS) {
+     const int e = pk[p];
++    if (e < 0 || e >= E) continue;
+     int rank = 0;
+     for (int q = 0; q < p; ++q) rank += pk[q] == e;
+     members[off[e] + rank] = p;
+@@ -257,8 +259,9 @@ __device__ __forceinline__ void rank_pairs(const int* __restrict__ picks, int P,
+   for (int e = tid; e < E; e += PLAN_THREADS) cnt[e] = 0;
+   __syncthreads();
+   const int p = blockIdx.x * PLAN_THREADS + tid;
+-  const bool ok = p < P;
+-  const int e = ok ? picks[p] : -1 - lane;
++  const int raw = p < P ? picks[p] : -1;
++  const bool ok = raw >= 0 && raw < E;
++  const int e = ok ? raw : -1 - lane;
+   const unsigned same = __match_any_sync(0xffffffffu, e);
+   const int below = __popc(same & ((1u << lane) - 1u));
+   for (int w = 0; w < PLAN_THREADS / 32; ++w) {
+@@ -304,7 +307,10 @@ __global__ void __launch_bounds__(PLAN_THREADS)
+ __global__ void plan_scatter(const int* __restrict__ picks, int P, int E, const int* __restrict__ rank,
+                              const int* __restrict__ hist, int* __restrict__ members) {
+   const int p = blockIdx.x * blockDim.x + threadIdx.x;
+-  if (p < P) members[hist[(size_t)(p / PLAN_THREADS) * E + picks[p]] + rank[p]] = p;
++  if (p < P) {
++    const int e = picks[p];
++    if (e >= 0 && e < E) members[hist[(size_t)(p / PLAN_THREADS) * E + e] + rank[p]] = p;
++  }
+ }
+ 
+ // plan_scatter over the first *rows rows' pairs (per a row).
+@@ -312,7 +318,10 @@ __global__ void plan_scatter_rows(const int* __restrict__ picks, int P, int E, c
+                                   const int* __restrict__ hist, int* __restrict__ members, const int* __restrict__ rows,
+                                   int per) {
+   const int p = blockIdx.x * blockDim.x + threadIdx.x;
+-  if (p < min(P, *rows * per)) members[hist[(size_t)(p / PLAN_THREADS) * E + picks[p]] + rank[p]] = p;
++  if (p < min(P, *rows * per)) {
++    const int e = picks[p];
++    if (e >= 0 && e < E) members[hist[(size_t)(p / PLAN_THREADS) * E + e] + rank[p]] = p;
++  }
+ }
+ 
+ } // namespace tf_experts
+diff --git a/zig/kernels/cuda/glm_mm.cu b/zig/kernels/cuda/glm_mm.cu
+index 71cc276..68d6f72 100644
+--- a/zig/kernels/cuda/glm_mm.cu
++++ b/zig/kernels/cuda/glm_mm.cu
+@@ -56,6 +56,35 @@ __device__ __forceinline__ int frag_k(int lane, int v) {
+     return kt * 16 + 2 * t + (j & 1) + (j >> 1) * 8;
+ }
+ 
++__device__ __forceinline__ void cp16_l2(void* dst, const void* src) {
++#if __CUDA_ARCH__ >= 900
++    const uint32_t d = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
++    asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;\n" ::"r"(d), "l"(src));
++#else
++    cp16(dst, src);
++#endif
++}
++
++// Bit-identical 8-bit decode helper (interleaved with MMA to cut register pressure).
++__device__ __forceinline__ void bpairs8_kt(const uint32_t* __restrict__ p, int kt, uint32_t& b0, uint32_t& b1) {
++    const uint32_t w = p[kt];
++    const uint32_t u0 = __byte_perm(w, 0u, 0x4140);
++    const uint32_t u1 = __byte_perm(w, 0u, 0x4342);
++    const uint32_t t0 = (u0 & 0x007F007Fu) | 0x43004300u;
++    const uint32_t s0 = 0x43804380u ^ (u0 & 0x00800080u);
++    const uint32_t t1 = (u1 & 0x007F007Fu) | 0x43004300u;
++    const uint32_t s1 = 0x43804380u ^ (u1 & 0x00800080u);
++#if __CUDA_ARCH__ >= 900
++    asm("sub.rn.bf16x2 %0, %1, %2;\n" : "=r"(b0) : "r"(t0), "r"(s0));
++    asm("sub.rn.bf16x2 %0, %1, %2;\n" : "=r"(b1) : "r"(t1), "r"(s1));
++#else
++    const __nv_bfloat162 h0 = __hsub2(*reinterpret_cast<const __nv_bfloat162*>(&t0), *reinterpret_cast<const __nv_bfloat162*>(&s0));
++    const __nv_bfloat162 h1 = __hsub2(*reinterpret_cast<const __nv_bfloat162*>(&t1), *reinterpret_cast<const __nv_bfloat162*>(&s1));
++    b0 = *reinterpret_cast<const uint32_t*>(&h0);
++    b1 = *reinterpret_cast<const uint32_t*>(&h1);
++#endif
++}
++
+ // the B-fragment bf16 pairs of a chunk: pairs 2 kt and 2 kt + 1 are step kt's b0 and b1
+ template <int BITS>
+ __device__ __forceinline__ void bpairs(const uint32_t* __restrict__ p, uint32_t (&b)[8]) {
+@@ -133,17 +162,31 @@ __device__ __forceinline__ void mm_kernel(const __nv_bfloat16* __restrict__ x, l
+     auto loadW = [&](int st, int g) {
+         unsigned char* pw = stage(st) + T::X;
+         constexpr int PER_TILE = 32 * T::WPC * 4 / 16;        // 16-byte pieces of one column tile's chunks
+-        for (int c = tid; c < 8 * PER_TILE; c += T::THREADS) {
+-            const int tt = c / PER_TILE, off = c % PER_TILE;
+-            if (t0 + tt >= N8) continue;
+-            const long long src = ((long long)(t0 + tt) * KG + g) * 32 * T::WPC * 4 + off * 16;
+-            cp16(pw + c * 16, reinterpret_cast<const unsigned char*>(w) + src);
+-        }
+-        if constexpr (BITS != 16) {
++        if constexpr (BITS == 8) {
++            // Contiguous 64-col block layout [blk][g][in_blk][lane]: 1 single 4 KiB burst + 128 B scale line per K-group.
++            const int b0 = t0 >> 3;
++            const int tib = min(8, N8 - (b0 << 3));
++            const long long base_tile = (long long)(b0 << 3) * KG + (long long)g * tib;
++            const unsigned char* wsrc = reinterpret_cast<const unsigned char*>(w) + base_tile * 512LL;
++            const int total_c = tib * PER_TILE;
++            for (int c = tid; c < total_c; c += T::THREADS)
++                cp16_l2(pw + c * 16, wsrc + c * 16);
+             unsigned char* ps = pw + T::W;
+-            for (int tt = tid; tt < 8; tt += T::THREADS) {
++            if (tid < tib)
++                cp16_l2(ps + tid * 16, s + (base_tile + tid) * 8LL);
++        } else {
++            for (int c = tid; c < 8 * PER_TILE; c += T::THREADS) {
++                const int tt = c / PER_TILE, off = c % PER_TILE;
+                 if (t0 + tt >= N8) continue;
+-                cp16(ps + tt * 16, s + ((long long)(t0 + tt) * KG + g) * 8);
++                const long long src = ((long long)(t0 + tt) * KG + g) * 32 * T::WPC * 4 + off * 16;
++                cp16(pw + c * 16, reinterpret_cast<const unsigned char*>(w) + src);
++            }
++            if constexpr (BITS != 16) {
++                unsigned char* ps = pw + T::W;
++                for (int tt = tid; tt < 8; tt += T::THREADS) {
++                    if (t0 + tt >= N8) continue;
++                    cp16(ps + tt * 16, s + ((long long)(t0 + tt) * KG + g) * 8);
++                }
+             }
+         }
+     };
+@@ -188,26 +231,49 @@ __device__ __forceinline__ void mm_kernel(const __nv_bfloat16* __restrict__ x, l
+         const unsigned char* p = stage(it % STAGES);
+         const uint32_t* pw = reinterpret_cast<const uint32_t*>(p + T::X);
+         const __half* ps = reinterpret_cast<const __half*>(p + T::X + T::W);
+-        uint32_t b[T::NT][8];
+-#pragma unroll
+-        for (int j = 0; j < T::NT; ++j) bpairs<BITS>(pw + ((wn * T::NT + j) * 32 + lane) * T::WPC, b[j]);
+         float d[T::MT][T::NT][4];
++        if constexpr (BITS == 8) {
+ #pragma unroll
+-        for (int kt = 0; kt < 4; ++kt) {
+-            uint32_t a[T::MT][4];
++            for (int kt = 0; kt < 4; ++kt) {
++                uint32_t a[T::MT][4];
+ #pragma unroll
+-            for (int i = 0; i < T::MT; ++i) {
+-                const int r = wm * (BM / WM) + i * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+-                const int ch = kt * 2 + (lane >> 4);
+-                ldmatrix4(a[i], p + r * T::ROW + swz<T::CHUNKS>(r, ch) * 16);
++                for (int i = 0; i < T::MT; ++i) {
++                    const int r = wm * (BM / WM) + i * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
++                    const int ch = kt * 2 + (lane >> 4);
++                    ldmatrix4(a[i], p + r * T::ROW + swz<T::CHUNKS>(r, ch) * 16);
++                }
++#pragma unroll
++                for (int j = 0; j < T::NT; ++j) {
++                    uint32_t b0, b1;
++                    bpairs8_kt(pw + ((wn * T::NT + j) * 32 + lane) * T::WPC, kt, b0, b1);
++#pragma unroll
++                    for (int i = 0; i < T::MT; ++i) {
++                        if (kt == 0) mma0(d[i][j], a[i], b0, b1);
++                        else mma(d[i][j], a[i], b0, b1);
++                    }
++                }
+             }
++        } else {
++            uint32_t b[T::NT][8];
+ #pragma unroll
+-            for (int j = 0; j < T::NT; ++j)
++            for (int j = 0; j < T::NT; ++j) bpairs<BITS>(pw + ((wn * T::NT + j) * 32 + lane) * T::WPC, b[j]);
++#pragma unroll
++            for (int kt = 0; kt < 4; ++kt) {
++                uint32_t a[T::MT][4];
+ #pragma unroll
+                 for (int i = 0; i < T::MT; ++i) {
+-                    if (kt == 0) mma0(d[i][j], a[i], b[j][0], b[j][1]);
+-                    else mma(d[i][j], a[i], b[j][2 * kt], b[j][2 * kt + 1]);
++                    const int r = wm * (BM / WM) + i * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
++                    const int ch = kt * 2 + (lane >> 4);
++                    ldmatrix4(a[i], p + r * T::ROW + swz<T::CHUNKS>(r, ch) * 16);
+                 }
++#pragma unroll
++                for (int j = 0; j < T::NT; ++j)
++#pragma unroll
++                    for (int i = 0; i < T::MT; ++i) {
++                        if (kt == 0) mma0(d[i][j], a[i], b[j][0], b[j][1]);
++                        else mma(d[i][j], a[i], b[j][2 * kt], b[j][2 * kt + 1]);
++                    }
++            }
+         }
+ #pragma unroll
+         for (int j = 0; j < T::NT; ++j) {
+@@ -252,25 +318,6 @@ __device__ __forceinline__ void mm_kernel(const __nv_bfloat16* __restrict__ x, l
+ }
+ 
+ // Bit-identical 8-bit prefill GEMM: BM=64, BN=128, WM=2, WN=4, STAGES=3 (49,920 B -> 2 CTAs/SM, 0 spills, interleaved bpairs8).
+-__device__ __forceinline__ void bpairs8_kt(const uint32_t* __restrict__ p, int kt, uint32_t& b0, uint32_t& b1) {
+-    const uint32_t w = p[kt];
+-    const uint32_t u0 = __byte_perm(w, 0u, 0x4140);
+-    const uint32_t u1 = __byte_perm(w, 0u, 0x4342);
+-    const uint32_t t0 = (u0 & 0x007F007Fu) | 0x43004300u;
+-    const uint32_t s0 = 0x43804380u ^ (u0 & 0x00800080u);
+-    const uint32_t t1 = (u1 & 0x007F007Fu) | 0x43004300u;
+-    const uint32_t s1 = 0x43804380u ^ (u1 & 0x00800080u);
+-#if __CUDA_ARCH__ >= 900
+-    asm("sub.rn.bf16x2 %0, %1, %2;\n" : "=r"(b0) : "r"(t0), "r"(s0));
+-    asm("sub.rn.bf16x2 %0, %1, %2;\n" : "=r"(b1) : "r"(t1), "r"(s1));
+-#else
+-    const __nv_bfloat162 h0 = __hsub2(*reinterpret_cast<const __nv_bfloat162*>(&t0), *reinterpret_cast<const __nv_bfloat162*>(&s0));
+-    const __nv_bfloat162 h1 = __hsub2(*reinterpret_cast<const __nv_bfloat162*>(&t1), *reinterpret_cast<const __nv_bfloat162*>(&s1));
+-    b0 = *reinterpret_cast<const uint32_t*>(&h0);
+-    b1 = *reinterpret_cast<const uint32_t*>(&h1);
+-#endif
+-}
+-
+ template <int BITS, int BM, int BN, int WM, int WN, int STAGES>
+ __device__ __forceinline__ void mm_kernel(
+         const __nv_bfloat16* __restrict__ x, long long ldx, const uint32_t* __restrict__ w,
+@@ -297,15 +344,19 @@ __device__ __forceinline__ void mm_kernel(
+     };
+     auto loadW = [&](int st, int g) {
+         unsigned char* pw = stage(st) + X_B;
+-        constexpr int PER_TILE = 32;
+-        for (int c = tid; c < NT8 * PER_TILE; c += THREADS) {
+-            const int tt = c / PER_TILE, off = c % PER_TILE;
+-            if (t0 + tt >= N8) continue;
+-            const long long src = ((long long)(t0 + tt) * KG + g) * 32 * WPC * 4 + off * 16;
+-            cp16(pw + c * 16, reinterpret_cast<const unsigned char*>(w) + src);
+-        }
+-        if (tid < NT8 && t0 + tid < N8) {
+-            cp16(pw + W_B + tid * 16, s + ((long long)(t0 + tid) * KG + g) * 8);
++        const int b0 = t0 >> 3;
++        const int tib0 = min(8, N8 - (b0 << 3));
++        const long long base0 = (long long)(b0 << 3) * KG + (long long)g * tib0;
++        const unsigned char* s0 = reinterpret_cast<const unsigned char*>(w) + base0 * 512LL;
++        if (tid < tib0 * 32) cp16(pw + tid * 16, s0 + tid * 16);
++        if (tid < tib0) cp16(pw + W_B + tid * 16, s + (base0 + tid) * 8LL);
++        const int b1 = b0 + 1;
++        if ((b1 << 3) < N8) {
++            const int tib1 = min(8, N8 - (b1 << 3));
++            const long long base1 = (long long)(b1 << 3) * KG + (long long)g * tib1;
++            const unsigned char* s1 = reinterpret_cast<const unsigned char*>(w) + base1 * 512LL;
++            if (tid < tib1 * 32) cp16(pw + 4096 + tid * 16, s1 + tid * 16);
++            if (tid < tib1) cp16(pw + W_B + 128 + tid * 16, s + (base1 + tid) * 8LL);
+         }
+     };
+     float acc[MT][NT][4];
+@@ -476,7 +527,7 @@ GLM_MM_ROWS(4, 2)
+ #undef GLM_MM_ROWS
+ GLM_MM_ALL_ST(4, 3, 3)
+ GLM_MM_ALL_ST(6, 3, 3)
+-GLM_MM_ALL_ST(8, 5, 4)
++GLM_MM_ALL_ST(8, 4, 4)
+ GLM_MM_ALL_ST(16, 3, 3)
+ 
+ // -- tiling at load: ops.cu's packed rows and fp16 scales [N][K / 64] -> the tiled chunks and scales ---------------
+@@ -500,8 +551,16 @@ __device__ __forceinline__ void tile_packed(const uint32_t* __restrict__ src, co
+         codes16<BITS>(row + (long long)(k >> 4) * WPC, sq);
+         q[v] = sq[k & 15];
+     }
+-    pack16<BITS>(q, dst + c * WPC);
+-    if (lane < 8) ds[(tg * 8) + lane] = ss[(long long)(tt * 8 + lane) * KG + g];
++    if constexpr (BITS == 8) {
++        const int blk = tt >> 3, in_blk = tt & 7;
++        const int tib = min(8, N8 - (blk << 3));
++        const long long dst_tile = (long long)(blk << 3) * KG + (long long)g * tib + in_blk;
++        pack16<BITS>(q, dst + (dst_tile * 32 + lane) * WPC);
++        if (lane < 8) ds[dst_tile * 8 + lane] = ss[(long long)(tt * 8 + lane) * KG + g];
++    } else {
++        pack16<BITS>(q, dst + c * WPC);
++        if (lane < 8) ds[(tg * 8) + lane] = ss[(long long)(tt * 8 + lane) * KG + g];
++    }
+ }
+ 
+ extern "C" __global__ void glm_mm_tile4(const uint32_t* src, const __half* ss, uint32_t* dst, __half* ds, int N, int K) {
+diff --git a/zig/src/cuda/exl3_prompt.zig b/zig/src/cuda/exl3_prompt.zig
+index a1c4a23..f214995 100644
+--- a/zig/src/cuda/exl3_prompt.zig
++++ b/zig/src/cuda/exl3_prompt.zig
+@@ -92,11 +92,14 @@ pub const Kernels = struct {
+         if (!eligible(l) or rows == 0 or rows > sc.rows or stride < l.dims or stride > std.math.maxInt(i32)) return error.Exl3Shape;
+         _ = try bytes(l, rows, sc.slots);
+         if (skip) |id| if (id != l.experts or l.experts == grouped.max_experts) return error.Exl3Shape;
+-        const count = l.experts + @intFromBool(skip != null);
++        // Skip routing dummy shared-expert pairs (e == l.experts): plan_rank/scatter ignore e >= E, saving 64K+ dummy CTAs/chunk.
++        const skip_shared = skip != null and skip.? == l.experts;
++        const route_count = if (skip_shared) l.experts else (l.experts + @intFromBool(skip != null));
+         const skip_id: i32 = if (skip) |id| i(id) else -1;
+         const pairs = rows * sc.slots;
++        const routed_pairs = if (skip_shared) rows * (sc.slots - 1) else pairs;
+         const w = widths(l);
+-        try router.route(s, picks, pairs, count, tile, p);
++        try router.route(s, picks, pairs, route_count, tile, p);
+         if (l.shared_input) {
+             try go(k.rotate, s, .{ rows, l.dims / 128, 1 }, 32, e.pdl, .{ x, i(stride), l.suh_g, sc.xg, i(l.dims) });
+         } else {
+@@ -104,7 +107,7 @@ pub const Kernels = struct {
+             inline for (.{ x, i(stride), @as(i32, @backingInt(ex.DType.bf16)), picks, l.suh_g, l.suh_u, sc.xg, sc.xu, i(l.dims), i(sc.slots), i(l.experts) }) |v| args.add(v);
+             try launch.launch(e.rot_in, .{ .grid = .{ .x = @intCast(pairs), .y = @intCast(l.dims / 128), .z = 2 }, .block = .{ .x = 32 } }, s, &args);
+         }
+-        const items = grouped.maxItems(pairs, count, tile);
++        const items = grouped.maxItems(routed_pairs, route_count, tile);
+         const gu_smem: u32 = if (w.gu == 4) 49152 else 0;
+         try goSmem(if (w.gu == 4) k.gateup_k4 else if (w.gu == 6) k.gateup_k6 else k.gateup, s, .{ l.width / 128, items, 1 }, 256, gu_smem, e.pdl, .{ sc.xg, sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(if (l.shared_input) sc.slots else 1), l.limit, l.act_mode, skip_id });
+         if (w.d == 6 and (l.width & 63) == 0) {
+diff --git a/zig/src/families/glm/cuda_forward.zig b/zig/src/families/glm/cuda_forward.zig
+index 882283e..c639380 100644
+--- a/zig/src/families/glm/cuda_forward.zig
++++ b/zig/src/families/glm/cuda_forward.zig
+@@ -144,6 +144,18 @@ pub const ImageRows = struct { v: *images_mod.Images, slot: u32 };
+ /// One stream's rows of a shared window: rows row0..row0 + rows, on sequence `st` from its position.
+ pub const Seg = struct { st: *State, row0: usize, rows: usize };
+ 
++var l2pf_rmax_cached: std.atomic.Value(u32) = .init(0);
++fn l2pfRmax() usize {
++    const v = l2pf_rmax_cached.load(.monotonic);
++    if (v != 0) return v;
++    const r: u32 = if (std.c.getenv("TF_GLM_L2PF_RMAX")) |s|
++        std.fmt.parseInt(u32, std.mem.span(s), 10) catch 16
++    else
++        16;
++    l2pf_rmax_cached.store(if (r == 0) 16 else r, .monotonic);
++    return if (r == 0) 16 else r;
++}
++
+ pub const Forward = struct {
+     d: *const cuda.Driver,
+     m: *const Modules,
+@@ -160,6 +172,7 @@ pub const Forward = struct {
+     index_split: bool = false, // TF_GLM_INDEX_SPLIT: this prompt chunk's indexer rows split across the ranks (rank 0's choice)
+     l2pf: ?*const l2pf_mod.L2pf = null, // TF_GLM_L2PF: a decode window's sites read their next weights into L2
+     kv: ?*const kv_attn.Ctx = null, // TF_GLM_KV_SHARD: owner-computed attention's exchange room (null: unsharded)
++    skip_finish: bool = false, // non-final prefill chunk with no prompt_logprobs/MTP: skip streamMean + final norm + head
+ 
+     /// TF_GLM_L2PF on this forward: a decode window of this process's one rank (a prompt chunk reads at full rate).
+     pub fn prefetch(f: *const Forward) ?*const l2pf_mod.L2pf {
+@@ -444,7 +457,7 @@ pub const Forward = struct {
+                 g.st.deferred_keep = 0;
+             }
+         };
+-        try f.finish(R);
++        if (!f.skip_finish) try f.finish(R);
+         if (f.prof) |p| p.mark(f.stream, .head);
+     }
+ 
+@@ -468,7 +481,7 @@ pub const Forward = struct {
+                 if (r.segs.len > 0) try shared.mixer(f, r, l, li, di, R, slot(r, R)) else try f.mixer(r, l, li, di, R, @min(latent.chunksFor(r.st.pos + R), r.b.nch), slot(r, R));
+             }
+             if (f.prof) |p| p.mark(f.stream, if (layers[j].mixer == .kda) .kda else .mla);
+-            if (pf) |p| if (f.ranks[0].w.share.world > 1 or R <= 4) try p.fork(f.stream, j, .f);
++            if (pf) |p| if (f.ranks[0].w.share.world > 1 or R <= l2pfRmax()) try p.fork(f.stream, j, .f);
+             try f.resolve(R);
+             if (f.prof) |p| p.mark(f.stream, .gather_a);
+             prof_mod.context(f.prof, j, null, .ffn);
+@@ -511,7 +524,7 @@ pub const Forward = struct {
+                 .mla => di += 1,
+             }
+         }
+-        for (f.ranks) |r| try glue.streamMean(f.set(), f.stream, r.b.x, r.b.hidden, R, c.hidden, c.hc);
++        if (!f.skip_finish) for (f.ranks) |r| try glue.streamMean(f.set(), f.stream, r.b.x, r.b.hidden, R, c.hidden, c.hc);
+         if (pf) |p| try p.join(f.stream);
+     }
+ 
+diff --git a/zig/src/families/glm/cuda_glue.zig b/zig/src/families/glm/cuda_glue.zig
+index 5bb47ed..a3e2346 100644
+--- a/zig/src/families/glm/cuda_glue.zig
++++ b/zig/src/families/glm/cuda_glue.zig
+@@ -234,7 +234,7 @@ pub fn combine(set: Set, stream: cuda.Stream, y: u64, y_f32: bool, wts: u64, out
+     try rows8Launch(set.glue.combine, stream, &a, rows, d, .{ y, out });
+ }
+ 
+-/// glue.combine + shared slot read directly from sy (fp32 [rows][d]): skips tf_glm_put_slot copy.
++/// glue.combine + shared slot read directly from sy (fp32 [rows][d]): skips tf_glm_put_slot copy, bit-identical!
+ pub fn combineShared(set: Set, stream: cuda.Stream, y: u64, y_f32: bool, sy: u64, wts: u64, out: u64, rows: usize, d: usize, slots: usize) !void {
+     var a: cuda.Args = .{};
+     inline for (.{ y, @as(c_int, @intFromBool(y_f32)), sy, wts, out, i64of(d), cint(slots) }) |v| a.add(v);
+@@ -254,7 +254,7 @@ pub fn hcPre(set: Set, stream: cuda.Stream, x: u64, fn_w: u64, base: u64, scale:
+     if (d != 4096 or s != 4) return error.HcShape;
+     var a: cuda.Args = .{};
+     inline for (.{ x, fn_w, part, i64of(s * d), @as(c_int, hc_blocks) }) |v| a.add(v);
+-    // Decode windows: rows in [4..16] read fn once on 48 CTAs (grid 16x3); small rows use hc_partial8; prompts 4 rows/CTA.
++    // Decode windows: rows in [4..16] read fn once on 48 CTAs (grid 16x3); rows < 4 stay on hc_partial8 (bit-identical).
+     if (rows >= 4 and rows <= 16) {
+         a.add(cint(rows));
+         try cuda_pdl.launch(set.glue.hc_partial_dec, .{ .grid = .{ .x = hc_blocks, .y = 3 }, .block = .{ .x = 1024 } }, stream, &a);
+@@ -282,42 +282,73 @@ fn hcMmaOn() bool {
+     return on;
+ }
+ 
+-/// Fused hc_post + hc_pre for TP=1 prefill (world==1, S=4, D=4096): skips redundant global reads of x in hc_partial.
++/// Fused hc_post + hc_pre for TP=1 prefill (world==1, S=4, D=4096): 384-row strips keep 12 MiB xout hot in GB10 L2 for hc_finish.
+ pub fn hcPostPre(set: Set, stream: cuda.Stream, x: u64, g: u64, prev_post: u64, prev_comb: u64, fn_w: u64, base: u64, scale: u64, norm: Norm, out: u64, xs: u64, post: u64, comb: u64, part: u64, eps: f32, hc_eps: f32, iters: usize, rows: usize, d: usize, s: usize) !void {
+     if (d != 4096 or s != 4) return error.HcShape;
+-    var a: cuda.Args = .{};
+-    inline for (.{ x, x, g, prev_post, prev_comb, fn_w, part, i64of(d), i64of(rows) }) |v| a.add(v);
+-    if (rows >= 64 and hcMmaOn()) {
+-        try cuda_pdl.launch(set.glue.hc_post_partial_mma, .{ .grid = .{ .x = 4, .y = cdiv(rows, 16) }, .block = .{ .x = 256 } }, stream, &a);
+-    } else {
+-        try cuda_pdl.launch(set.glue.hc_post_partial, .{ .grid = .{ .x = 4, .y = cdiv(rows, 4) }, .block = .{ .x = 128 } }, stream, &a);
+-    }
+     const f, const w = switch (norm) {
+         .bf16 => |p| .{ set.glue.hc_finish, p },
+         .f32 => |p| .{ set.glue.hc_finish_f32w, p },
+     };
+-    var b: cuda.Args = .{};
+-    inline for (.{ x, part, base, scale, w, out, xs, post, comb, eps, hc_eps, @as(c_int, hc_blocks), cint(iters) }) |v| b.add(v);
+-    try cuda_pdl.launch(f, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, stream, &b);
++    const mma = rows >= 64 and hcMmaOn();
++    const strip: usize = if (mma and rows > 384) 384 else rows;
++    var r0: usize = 0;
++    while (r0 < rows) : (r0 += strip) {
++        const nr = @min(strip, rows - r0);
++        const xr = x + r0 * s * d * 2;
++        const gr = g + r0 * d * 4;
++        const ppr = prev_post + r0 * s * 4;
++        const pcr = prev_comb + r0 * s * s * 4;
++        const or_ = out + r0 * d * 2;
++        const xsr = if (xs != 0) xs + r0 * (d / 64) * 4 else 0;
++        const pr = post + r0 * s * 4;
++        const cr = comb + r0 * s * s * 4;
++        var a: cuda.Args = .{};
++        inline for (.{ xr, xr, gr, ppr, pcr, fn_w, part, i64of(d), i64of(nr) }) |v| a.add(v);
++        if (mma) {
++            try cuda_pdl.launch(set.glue.hc_post_partial_mma, .{ .grid = .{ .x = 4, .y = cdiv(nr, 16) }, .block = .{ .x = 256 } }, stream, &a);
++        } else {
++            try cuda_pdl.launch(set.glue.hc_post_partial, .{ .grid = .{ .x = 4, .y = cdiv(nr, 4) }, .block = .{ .x = 128 } }, stream, &a);
++        }
++        var b: cuda.Args = .{};
++        inline for (.{ xr, part, base, scale, w, or_, xsr, pr, cr, eps, hc_eps, @as(c_int, hc_blocks), cint(iters) }) |v| b.add(v);
++        try cuda_pdl.launch(f, .{ .grid = .{ .x = @intCast(nr) }, .block = .{ .x = 256 } }, stream, &b);
++    }
+ }
+ 
+-/// Fused combineShared + hc_post + hc_pre for TP=1 MoE prefill: computes branch in registers from ey + sy + wts.
++/// Fused combineShared + hc_post + hc_pre for TP=1 MoE prefill: 384-row L2-hot strips keep xout hot in GB10 L2.
+ pub fn hcPostPreCombine(set: Set, stream: cuda.Stream, x: u64, ey: u64, y_f32: bool, sy: u64, wts: u64, slots: usize, prev_post: u64, prev_comb: u64, fn_w: u64, base: u64, scale: u64, norm: Norm, out: u64, xs: u64, post: u64, comb: u64, part: u64, eps: f32, hc_eps: f32, iters: usize, rows: usize, d: usize, s: usize) !void {
+     if (d != 4096 or s != 4) return error.HcShape;
+-    var a: cuda.Args = .{};
+-    inline for (.{ x, x, ey, @as(c_int, @intFromBool(y_f32)), sy, wts, cint(slots), prev_post, prev_comb, fn_w, part, i64of(d), i64of(rows) }) |v| a.add(v);
+-    if (rows >= 64 and hcMmaOn()) {
+-        try cuda_pdl.launch(set.glue.hc_post_partial_combine_mma, .{ .grid = .{ .x = 4, .y = cdiv(rows, 16) }, .block = .{ .x = 256 } }, stream, &a);
+-    } else {
+-        try cuda_pdl.launch(set.glue.hc_post_partial_combine, .{ .grid = .{ .x = 4, .y = cdiv(rows, 4) }, .block = .{ .x = 128 } }, stream, &a);
+-    }
+     const f, const w = switch (norm) {
+         .bf16 => |p| .{ set.glue.hc_finish, p },
+         .f32 => |p| .{ set.glue.hc_finish_f32w, p },
+     };
+-    var b: cuda.Args = .{};
+-    inline for (.{ x, part, base, scale, w, out, xs, post, comb, eps, hc_eps, @as(c_int, hc_blocks), cint(iters) }) |v| b.add(v);
+-    try cuda_pdl.launch(f, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, stream, &b);
++    const mma = rows >= 64 and hcMmaOn();
++    const strip: usize = if (mma and rows > 384) 384 else rows;
++    const ey_eb: usize = if (y_f32) 4 else 2;
++    var r0: usize = 0;
++    while (r0 < rows) : (r0 += strip) {
++        const nr = @min(strip, rows - r0);
++        const xr = x + r0 * s * d * 2;
++        const eyr = ey + r0 * slots * d * ey_eb;
++        const syr = sy + r0 * d * 4;
++        const wtsr = wts + r0 * slots * 4;
++        const ppr = prev_post + r0 * s * 4;
++        const pcr = prev_comb + r0 * s * s * 4;
++        const or_ = out + r0 * d * 2;
++        const xsr = if (xs != 0) xs + r0 * (d / 64) * 4 else 0;
++        const pr = post + r0 * s * 4;
++        const cr = comb + r0 * s * s * 4;
++        var a: cuda.Args = .{};
++        inline for (.{ xr, xr, eyr, @as(c_int, @intFromBool(y_f32)), syr, wtsr, cint(slots), ppr, pcr, fn_w, part, i64of(d), i64of(nr) }) |v| a.add(v);
++        if (mma) {
++            try cuda_pdl.launch(set.glue.hc_post_partial_combine_mma, .{ .grid = .{ .x = 4, .y = cdiv(nr, 16) }, .block = .{ .x = 256 } }, stream, &a);
++        } else {
++            try cuda_pdl.launch(set.glue.hc_post_partial_combine, .{ .grid = .{ .x = 4, .y = cdiv(nr, 4) }, .block = .{ .x = 128 } }, stream, &a);
++        }
++        var b: cuda.Args = .{};
++        inline for (.{ xr, part, base, scale, w, or_, xsr, pr, cr, eps, hc_eps, @as(c_int, hc_blocks), cint(iters) }) |v| b.add(v);
++        try cuda_pdl.launch(f, .{ .grid = .{ .x = @intCast(nr) }, .block = .{ .x = 256 } }, stream, &b);
++    }
+ }
+ 
+ /// Fused combineShared + hc_post for TP=1 decode (world==1, S=4): skips b.gathered write/read & 42 launches/round.
+diff --git a/zig/src/families/glm/cuda_latent.zig b/zig/src/families/glm/cuda_latent.zig
+index 2e6a2ea..1c0ffeb 100644
+--- a/zig/src/families/glm/cuda_latent.zig
++++ b/zig/src/families/glm/cuda_latent.zig
+@@ -179,7 +179,7 @@ pub fn sparseAttentionFormat(set: glue.Set, stream: cuda.Stream, qa: u64, cache:
+     if (useDirect64(scales, t, rows, heads)) {
+         return chunksDirect64(set, stream, qa, cache, scales, t, 0, tokens, counts, out, rows, heads, lw, w, scale, true);
+     }
+-    const nch = chunksFor(w);
++    const nch = if (w > chunk and (w % chunk) <= 16) w / chunk else chunksFor(w);
+     try chunks(set, stream, qa, cache, scales, t, 0, tokens, counts, p, rows, heads, lw, nch, w, scale, headBlock(rows), true);
+     try merge(set, stream, p, out, counts, rows, heads, lw, nch, true);
+ }
+diff --git a/zig/src/families/glm/cuda_mm.zig b/zig/src/families/glm/cuda_mm.zig
+index 2c921bf..ace785d 100644
+--- a/zig/src/families/glm/cuda_mm.zig
++++ b/zig/src/families/glm/cuda_mm.zig
+@@ -90,7 +90,7 @@ pub fn sharedBytesStages(bits: u8, bm: usize, stages: usize) u32 {
+ }
+ 
+ pub fn sharedBytes(bits: u8, bm: usize) u32 {
+-    const stages: usize = if (bits == 8 and bm == 16) 5 else if (bits == 8 and bm == 32) 4 else 3;
++    const stages: usize = if (bits == 8 and (bm == 16 or bm == 32)) 4 else 3;
+     return sharedBytesStages(bits, bm, stages);
+ }
+ 
+@@ -137,9 +137,27 @@ pub fn matmul(k: *const Kernels, s: cuda.Stream, x: u64, ldx: usize, w: Tiled, o
+         const row_blocks: u32 = @intCast((rows + bm - 1) / bm);
+         if (big) {
+             if (w.bits == 8) {
+-                const rb64: u32 = @intCast((rows + 63) / 64);
++                // Keep each M-strip's X input <= 16 MiB so ROWS_FIRST 64x128 stays hot in GB10's 24 MiB L2 (diff=0).
++                const strip_m: usize = @max(@as(usize, 64), ((16 * 1024 * 1024) / (w.k * 2)) & ~@as(usize, 63));
+                 const cb128: u32 = @intCast((w.n + 127) / 128);
+-                try cuda.launch.launch(k.prompt8_64x128, .{ .grid = .{ .x = rb64, .y = cb128 }, .block = .{ .x = 256 }, .shared = prompt8_64x128_smem, .pdl = k.pdl }, s, &a);
++                var s0: usize = 0;
++                while (s0 < rows) : (s0 += strip_m) {
++                    const nr = @min(strip_m, rows - s0);
++                    const rb64: u32 = @intCast((nr + 63) / 64);
++                    var sa: cuda.Args = .{};
++                    sa.add(x + (done + s0) * ldx * 2);
++                    sa.add(@as(c_longlong, @intCast(ldx)));
++                    sa.add(w.w);
++                    sa.add(w.s);
++                    sa.add(o + s0 * w.n * @as(usize, if (wide) 4 else 2));
++                    sa.add(part);
++                    sa.add(@as(c_int, @intFromBool(wide)));
++                    sa.add(@as(c_int, @intCast(nr)));
++                    sa.add(@as(c_int, @intCast(w.n)));
++                    sa.add(@as(c_int, @intCast(w.k)));
++                    sa.add(@as(c_int, 1));
++                    try cuda.launch.launch(k.prompt8_64x128, .{ .grid = .{ .x = rb64, .y = cb128 }, .block = .{ .x = 256 }, .shared = prompt8_64x128_smem, .pdl = k.pdl }, s, &sa);
++                }
+             } else {
+                 const f = if (wi == 0) k.prompt else k.packed_prompt[wi - 1];
+                 const sb = if (wi == 0) smem(128) else sharedBytesStages(w.bits, 128, 2);

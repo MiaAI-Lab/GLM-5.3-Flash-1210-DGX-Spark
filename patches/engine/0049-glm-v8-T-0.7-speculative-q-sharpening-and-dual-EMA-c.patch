@@ -1,0 +1,153 @@
+From e60b61d191170aa5795331ef22573ae0aed4ad8e Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 16:53:34 +0200
+Subject: [PATCH 49/50] glm v8: T=0.7 speculative q-sharpening and dual-EMA
+ convex allocator
+
+---
+ zig/src/core/lanes/engine.zig             | 14 ++++++++------
+ zig/src/core/lanes/windows.zig            |  9 +++++----
+ zig/src/families/glm/cuda_copy_policy.zig | 18 ++++--------------
+ zig/src/families/glm/cuda_lanes.zig       |  2 +-
+ zig/src/families/glm/dflash_select.zig    |  7 ++++---
+ 5 files changed, 22 insertions(+), 28 deletions(-)
+
+diff --git a/zig/src/core/lanes/engine.zig b/zig/src/core/lanes/engine.zig
+index 1f1ae68..14adf87 100644
+--- a/zig/src/core/lanes/engine.zig
++++ b/zig/src/core/lanes/engine.zig
+@@ -54,8 +54,9 @@ pub const Engine = struct {
+     arena: std.heap.ArenaAllocator, // a round's temporaries
+     unread: std.ArrayList(Unread) = .empty, // queued draws the log reads at the step's end
+     price_log: ?bool = null, // TF_SHARED_PRICE_LOG, read at the first priced shared round (lanes/price_log.zig)
+-    // Online EMA of committed tokens / round_ms split by [sampled][ctx_band][streams] with fast warmup (no cross-workload poisoning).
+-    lambda_ema: [2][3][8]f64 = @splat(@splat(.{ 0.0, 0.0280, 0.0430, 0.0520, 0.0595, 0.0625, 0.0645, 0.0660 })),
++    // Online dual-EMA of committed tokens / round_ms split by [sampled][ctx_band][streams] (zero Jensen bias, low C=4 variance).
++    lambda_tok: [2][3][8]f64 = @splat(@splat(.{ 0.0, 2.15, 4.45, 6.50, 8.70, 9.60, 10.50, 11.40 })),
++    lambda_ms: [2][3][8]f64 = @splat(@splat(.{ 1.0, 73.5, 98.0, 118.0, 136.0, 148.0, 160.0, 172.0 })),
+     lambda_cnt: [2][3][8]u32 = @splat(@splat(@splat(0))),
+     pub fn ctxBand(max_pos: u64) usize {
+         if (max_pos < 4096) return 0;
+@@ -66,17 +67,18 @@ pub const Engine = struct {
+         const m: usize = @intFromBool(sampled);
+         const b = ctxBand(max_pos);
+         const idx = @min(streams, 7);
+-        return e.lambda_ema[m][b][idx];
++        const denom = e.lambda_ms[m][b][idx];
++        return if (denom > 1.0) std.math.clamp(e.lambda_tok[m][b][idx] / denom, 0.008, 0.18) else 0.028;
+     }
+     pub fn observeLambda(e: *Engine, streams: usize, sampled: bool, max_pos: u64, committed: usize, ms: f64) void {
+         if (!e.cfg.global_lambda or streams == 0 or committed == 0 or ms < 15.0 or ms > 500.0) return;
+         const m: usize = @intFromBool(sampled);
+         const b = ctxBand(max_pos);
+         const idx = @min(streams, 7);
+-        const obs = std.math.clamp(@as(f64, @floatFromInt(committed)) / ms, 0.008, 0.18);
+         const n = e.lambda_cnt[m][b][idx];
+-        const alpha: f64 = @max(0.08, 1.0 / @as(f64, @floatFromInt(n + 4)));
+-        e.lambda_ema[m][b][idx] = (1.0 - alpha) * e.lambda_ema[m][b][idx] + alpha * obs;
++        const alpha: f64 = @max(0.04, 1.0 / @as(f64, @floatFromInt(n + 8)));
++        e.lambda_tok[m][b][idx] = (1.0 - alpha) * e.lambda_tok[m][b][idx] + alpha * @as(f64, @floatFromInt(committed));
++        e.lambda_ms[m][b][idx] = (1.0 - alpha) * e.lambda_ms[m][b][idx] + alpha * ms;
+         if (n < 1000) e.lambda_cnt[m][b][idx] = n + 1;
+     }
+     pub fn init(gpa: Allocator, cfg: *const Config, backend: be.Backend, clock: be.Clock) Engine {
+diff --git a/zig/src/core/lanes/windows.zig b/zig/src/core/lanes/windows.zig
+index a4b6917..9fe4d17 100644
+--- a/zig/src/core/lanes/windows.zig
++++ b/zig/src/core/lanes/windows.zig
+@@ -312,13 +312,14 @@ pub fn allocate(e: *Engine, plans: []Plan) !void {
+     var max_pos: u64 = 0;
+     for (plans) |p| max_pos = @max(max_pos, p.stream.cache_len);
+     const lam: f64 = if (e.cfg.global_lambda and !explicit and !has_copy) e.lambdaFor(plans.len, anySampled(plans), max_pos) else 0.0;
+-    const lone_lam = plans.len == 1 and lam > 0.0;
+-    const overhead = if (explicit or live or lone_lam) 0 else e.rule.overheadMs(plans.len, anySampled(plans));
+-    const paired = if (explicit or live or lone_lam) null else e.rule.verifyPrice(plans.len, anySampled(plans));
++    const use_lam = lam > 0.0;
++    const ctx_row_ms: f64 = if (use_lam and @import("engine.zig").Engine.ctxBand(max_pos) == 2) 1.8 else 0.0;
++    const overhead = if (explicit or live or use_lam) 0 else e.rule.overheadMs(plans.len, anySampled(plans));
++    const paired = if (explicit or live or use_lam) null else e.rule.verifyPrice(plans.len, anySampled(plans));
+     const counts = if (paired) |p|
+         try alloc.allocateDrafts(a, fixed, probs, costs, p.fixed, e.rule.row_cost.capRows(plans.len, anySampled(plans), @max(plans.len, e.cfg.batch_rows)), .{ .plain_ms = p.plain, .row_ms = p.row, .least_rows = e.rule.row_cost.leastRows(plans.len, anySampled(plans)), .lambda_ms = lam })
+     else
+-        try alloc.allocateDrafts(a, fixed, probs, costs, overhead, if (explicit or live or lone_lam) @max(plans.len, e.cfg.batch_rows) else e.rule.row_cost.capRows(plans.len, anySampled(plans), @max(plans.len, e.cfg.batch_rows)), .{ .row_ms = if (explicit or live or lone_lam) 0 else e.rule.row_cost.extraMs(plans.len, anySampled(plans)), .least_rows = if (explicit or live or lone_lam) 0 else e.rule.row_cost.leastRows(plans.len, anySampled(plans)), .lambda_ms = lam });
++        try alloc.allocateDrafts(a, fixed, probs, costs, overhead, if (explicit or live or use_lam) @max(plans.len, e.cfg.batch_rows) else e.rule.row_cost.capRows(plans.len, anySampled(plans), @max(plans.len, e.cfg.batch_rows)), .{ .row_ms = if (use_lam) ctx_row_ms else if (explicit or live) 0 else e.rule.row_cost.extraMs(plans.len, anySampled(plans)), .least_rows = if (explicit or live or use_lam) 0 else e.rule.row_cost.leastRows(plans.len, anySampled(plans)), .lambda_ms = lam });
+     const trial = if (live) lone_costs.probe(e, plans[0]) else null;
+     if (trial) |count| {
+         counts[0] = count;
+diff --git a/zig/src/families/glm/cuda_copy_policy.zig b/zig/src/families/glm/cuda_copy_policy.zig
+index 50189e4..9ca8f7c 100644
+--- a/zig/src/families/glm/cuda_copy_policy.zig
++++ b/zig/src/families/glm/cuda_copy_policy.zig
+@@ -5,20 +5,10 @@ const engine = @import("cuda_engine.zig");
+ /// With DFlash2: a window's ms by rows on two GB10s (EXL3, TF_GLM_PROF: 86 to 107 ms at 5 to 8), shared as glm_cuda's.
+ pub const window_costs = costTable(@import("cuda_forward.zig").window_rows, 52.0, 6.8);
+ pub const shared_costs = costTable(engine.shared_rows, 76.0, 4.1);
+-/// On one GB10 (TP=1, EXL3 2.33bpw, v7): measured ~56.9 ms at 1 row, +6.45 ms/row.
+-pub const window_costs_tp1 = costTable(@import("cuda_forward.zig").window_rows, 56.9, 6.45);
+-/// Shared TP=1 verify slopes (v7 with L2PF_RMAX=16 & contiguous glm_mm8): ~5.75 ms/row (w<=8) and ~5.05 ms/row (w>8).
+-pub const shared_costs_tp1 = sharedTableTp1(engine.shared_rows);
+-
+-fn sharedTableTp1(comptime n: usize) [n]lanes.config.Cost {
+-    var c: [n]lanes.config.Cost = undefined;
+-    var ms: f64 = 56.5;
+-    for (&c, 0..) |*x, i| {
+-        if (i > 0) ms += if (i < 8) 5.75 else 5.05;
+-        x.* = .{ .width = i + 1, .ms = ms };
+-    }
+-    return c;
+-}
++/// On one GB10 (TP=1, EXL3 2.33bpw, v8): measured ~55.5 ms at 1 row, +6.20 ms/row (constant slope = causally prefix-separable).
++pub const window_costs_tp1 = costTable(@import("cuda_forward.zig").window_rows, 55.5, 6.20);
++/// Shared TP=1 verify table (v8 with EXL3 g_sk=1 + KDA W8/TR8): strictly convex constant slope 4.95 ms/row (zero w=8 kink).
++pub const shared_costs_tp1 = costTable(engine.shared_rows, 55.5, 4.95);
+ 
+ fn costTable(comptime n: usize, comptime one: f64, comptime row: f64) [n]lanes.config.Cost {
+     var c: [n]lanes.config.Cost = undefined;
+diff --git a/zig/src/families/glm/cuda_lanes.zig b/zig/src/families/glm/cuda_lanes.zig
+index 26060a5..e0957ae 100644
+--- a/zig/src/families/glm/cuda_lanes.zig
++++ b/zig/src/families/glm/cuda_lanes.zig
+@@ -595,7 +595,7 @@ fn allocLambdaOn() bool {
+         }
+         try self.x.block(reqs[0..requests.len]);
+         const use_lambda = self.x.e.share.world == 1 and allocLambdaOn() and std.c.getenv("TF_GLM_DRAFT_CONFIDENCE") == null;
+-        const cut = if (use_lambda) 0.23 else try dflash.confidenceFor(self.x.e.share.world);
++        const cut = if (use_lambda) 0.0 else try dflash.confidenceFor(self.x.e.share.world);
+         for (requests, held[0..requests.len]) |r, l| {
+             l.held_n = @min(r.depth, max_held);
+             if (cut > 0.0) {
+diff --git a/zig/src/families/glm/dflash_select.zig b/zig/src/families/glm/dflash_select.zig
+index 8a87fe5..4f6b4ae 100644
+--- a/zig/src/families/glm/dflash_select.zig
++++ b/zig/src/families/glm/dflash_select.zig
+@@ -58,16 +58,16 @@ var mc_qtemp_bits: std.atomic.Value(u32) = .init(0xFFFF_FFFF);
+ var mc_qtemp_override: std.atomic.Value(u8) = .init(0); // 0=unchecked, 1=default, 2=override
+ fn mcQTemp(t: usize) f32 {
+     const mode = mc_qtemp_override.load(.monotonic);
+-    if (mode == 1) return if (t == 1) 1.05 else 1.15;
++    if (mode == 1) return if (t == 1) 0.96 else 1.08;
+     if (mode == 2) return @bitCast(mc_qtemp_bits.load(.monotonic));
+     if (std.c.getenv("TF_GLM_MC_QTEMP")) |s| {
+-        const val = std.fmt.parseFloat(f32, std.mem.span(s)) catch 1.05;
++        const val = std.fmt.parseFloat(f32, std.mem.span(s)) catch 0.96;
+         mc_qtemp_bits.store(@bitCast(val), .monotonic);
+         mc_qtemp_override.store(2, .monotonic);
+         return val;
+     }
+     mc_qtemp_override.store(1, .monotonic);
+-    return if (t == 1) 1.05 else 1.15;
++    return if (t == 1) 0.96 else 1.08;
+ }
+ 
+ var mc_ptemp_bits: std.atomic.Value(u32) = .init(0xFFFF_FFFF);
+@@ -187,6 +187,7 @@ pub fn select(dr: *const df.Drafter, i: usize, M: usize, S: usize, q: df.Req) vo
+             var pg: [RANK]f32 = undefined;
+             for (&pg, P, g) |*o, p, x| o.* = bf(p) * x;
+             for (0..n) |m| {
++                if (m + 1 < n) @prefetch(dr.succ.ptr + @as(usize, c[m + 1].id) * RANK, .{ .rw = .read, .locality = 1 });
+                 const Sc = dr.succ[@as(usize, c[m].id) * RANK ..][0..RANK];
+                 var vsum: @Vector(8, f32) = @splat(0.0);
+                 var k: usize = 0;
+-- 
+2.43.0
+

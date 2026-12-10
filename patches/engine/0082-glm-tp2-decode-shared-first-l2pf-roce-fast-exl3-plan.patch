@@ -1,0 +1,470 @@
+diff --git a/zig/kernels/cuda/roce_gather.cu b/zig/kernels/cuda/roce_gather.cu
+index 7c2d2c8..2dfd51c 100644
+--- a/zig/kernels/cuda/roce_gather.cu
++++ b/zig/kernels/cuda/roce_gather.cu
+@@ -6,6 +6,8 @@ namespace {
+ 
+ constexpr int C_SEQ = 0, C_NBYTES = 1, C_ERROR = 3, C_HCA = 4, C_PEER = 5;  // ctrl words (C_NBYTES + slot)
+ constexpr int FLAG_STRIDE = 128;
++// Adaptive striping threshold matching roce.zig's single_hca_bytes (32 KiB = 2048 x 16B packs).
++constexpr int SINGLE_HCA_PACKS = 2048;
+ // counters (device memory, u32): epoch, poison, then stage and tail arrivals for each grid size class
+ constexpr int K_EPOCH = 0, K_POISON = 1, K_CLASSES = 4;
+ 
+@@ -33,16 +35,19 @@ __device__ __forceinline__ uint4 ld_relaxed_sys4(const uint4* p) {
+ __device__ __forceinline__ void st_relaxed_sys(uint32_t* p, uint32_t v) {
+     asm volatile("st.relaxed.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+ }
++__device__ __forceinline__ void st_release_sys(uint32_t* p, uint32_t v) {
++    asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
++}
+ __device__ __forceinline__ void st_release_gpu(uint32_t* p, uint32_t v) {
+     asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+ }
+-__device__ __forceinline__ uint32_t arrive(uint32_t* p) {
++__device__ __forceinline__ uint32_t arrive_acq_rel(uint32_t* p) {
+     uint32_t old;
+-    asm volatile("atom.relaxed.gpu.global.add.u32 %0, [%1], 1;" : "=r"(old) : "l"(p) : "memory");
++    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;" : "=r"(old) : "l"(p) : "memory");
+     return old;
+ }
+-__device__ __forceinline__ void fence_sys() { asm volatile("fence.sc.sys;" ::: "memory"); }
+-__device__ __forceinline__ void fence_gpu() { asm volatile("fence.sc.gpu;" ::: "memory"); }
++__device__ __forceinline__ void fence_acq_rel_sys() { asm volatile("fence.acq_rel.sys;" ::: "memory"); }
++__device__ __forceinline__ void fence_acq_rel_gpu() { asm volatile("fence.acq_rel.gpu;" ::: "memory"); }
+ 
+ }  // namespace
+ 
+@@ -63,15 +68,20 @@ extern "C" __global__ void __launch_bounds__(512) roce_gather(
+     for (int i = at; i < packs; i += stride) mine[i] = in[i];
+     __syncthreads();
+     if (tid == 0) {  // 2. the doorbell, by the last block to stage
+-        fence_sys();
+-        if ((arrive(stage) + 1u) % gridDim.x == 0u) {
++        if (gridDim.x == 1) {
+             st_relaxed_sys(ctrl + C_NBYTES + slot, (uint32_t)packs * 16u);
+-            fence_sys();
+-            st_relaxed_sys(ctrl + C_SEQ, seq);
++            st_release_sys(ctrl + C_SEQ, seq);
++        } else {
++            fence_acq_rel_sys();
++            if ((arrive_acq_rel(stage) + 1u) % gridDim.x == 0u) {
++                st_relaxed_sys(ctrl + C_NBYTES + slot, (uint32_t)packs * 16u);
++                st_release_sys(ctrl + C_SEQ, seq);
++            }
+         }
+     }
+-    if (tid < peers * n_hca) {  // 3. every peer's stripes: one thread a (peer, HCA) flag
+-        const int p = tid / n_hca, h = tid - p * n_hca;
++    const int active_hca = (packs <= SINGLE_HCA_PACKS) ? 1 : n_hca;
++    if (tid < peers * active_hca) {  // 3. every peer's stripes: one thread a (peer, HCA) flag
++        const int p = tid / active_hca, h = tid - p * active_hca;
+         const uint32_t* flag = reinterpret_cast<const uint32_t*>(flags + (((long long)slot * peers + p) * n_hca + h) * FLAG_STRIDE);
+         uint32_t polls = 0;
+         while (ld_acquire_sys(flag) != seq) {
+@@ -97,10 +107,14 @@ extern "C" __global__ void __launch_bounds__(512) roce_gather(
+             }
+         }
+     }
+-    fence_gpu();  // 5. the epoch, by the last block to finish
+-    __syncthreads();
+-    if (tid == 0 && (arrive(tail) + 1u) % gridDim.x == 0u) {
+-        fence_gpu();
+-        if (ld_relaxed_sys(ctrl + C_ERROR) == 0u) st_release_gpu(counters + K_EPOCH, seq);
++    if (gridDim.x == 1) {  // 5. the epoch: single-block fast path avoids cross-SM atomics and fences
++        __syncthreads();
++        if (tid == 0 && ld_relaxed_sys(ctrl + C_ERROR) == 0u) st_release_gpu(counters + K_EPOCH, seq);
++    } else {
++        fence_acq_rel_gpu();
++        __syncthreads();
++        if (tid == 0 && (arrive_acq_rel(tail) + 1u) % gridDim.x == 0u) {
++            if (ld_relaxed_sys(ctrl + C_ERROR) == 0u) st_release_gpu(counters + K_EPOCH, seq);
++        }
+     }
+ }
+diff --git a/zig/src/cuda/exl3.zig b/zig/src/cuda/exl3.zig
+index 975f26b..2d7e974 100644
+--- a/zig/src/cuda/exl3.zig
++++ b/zig/src/cuda/exl3.zig
+@@ -144,12 +144,20 @@ pub const Weight = struct {
+ pub fn planOf(w: Weight) struct { sk: u32, wk: u32 } {
+     if (w.sk != 0) return .{ .sk = w.sk, .wk = w.wk };
+     if (w.codebook == .mul1 and (w.halves == 10 or w.halves == 12)) {
+-        // GB10 (48 SMs): 128-block target keeps NB=32 (shared.down, kda.o, mla.o, indexer.wq_b) at sk=4;
++        // GB10 (48 SMs): 128-block target keeps NB=32 (kda.o, mla.o, indexer.wq_b) at sk=4;
+         // 4 warps on all NB>=64 (kda.qkv 192 CTAs = 4 CTAs/SM exact wave fill, mla.q_b, lm_head);
+-        // sk=4, wk=4 on NB=16 K=4096 (grouped shared.gu: 128 CTAs total) halves z traffic vs sk=8 while saturating all 48 SMs.
++        // sk=4, wk=4 on NB=16 K=4096 (grouped shared.gu: 128 CTAs total) halves z traffic vs sk=8 while saturating all 48 SMs;
++        // TP=2 shapes: shared.down (K=768, N=4096, NB=32) uses sk=3 (96 CTAs vs 32 CTAs, -20%),
++        // and dsa.q_b (K=2048, N=8192, NB=64) uses sk=2 (128 CTAs vs 64 CTAs, -25%).
+         var p = plan(w.k, w.n, 128, 8);
+         const nb = w.n / 128;
+-        if (nb >= wide_blocks) {
++        if (w.k == 768 and w.n == 4096) {
++            p.sk = 3;
++            p.wk = 4;
++        } else if (w.k == 2048 and w.n == 8192) {
++            p.sk = 2;
++            p.wk = 4;
++        } else if (nb >= wide_blocks) {
+             p.wk = 4;
+         } else if (nb == 16 and w.k == 4096) {
+             p.sk = 4;
+@@ -342,18 +350,22 @@ pub const Linear = struct {
+             rot.suh[0] = ws[0].suh;
+             rot.xh[0] = xh;
+         }
++        // TP=2 KDA qkv group (3x 4096x4096 5/6-bit mul1): sk=1 launches 96 CTAs (exact 2 waves on 48 SMs)
++        // with zero split-K z-partial writes/reductions (-0.24 ms/35L cold DRAM).
++        const group_sk1 = ws.len == 3 and ws[0].codebook == .mul1 and (ws[0].halves == 10 or ws[0].halves == 12) and k == 4096 and ws[0].n == 4096 and ws[1].n == 4096 and ws[2].n == 4096 and ws[0].sk == 0 and ws[1].sk == 0 and ws[2].sk == 0;
+         for (ws, ys, 0..) |w, y, i| {
+-            const p = planOf(w);
+-            if (p.sk > 1 and z == 0) return error.Exl3Scratch;
++            const p0 = planOf(w);
++            const sk: u32 = if (group_sk1) 1 else p0.sk;
++            if (sk > 1 and z == 0) return error.Exl3Scratch;
+             const slot_xh = if (shared_suh) xh else xh + i * m * k * 2;
+             if (!shared_suh) {
+                 rot.suh[i] = w.suh;
+                 rot.xh[i] = slot_xh;
+             }
+-            g.l[i] = .{ .xh = slot_xh, .t = w.trellis, .stride_k = @intCast(w.stride_k), .stride_nb = @intCast(w.stride_nb), .svh = w.svh, .bias = w.bias, .y = y, .z = if (p.sk > 1) zat else 0, .counters = cat, .y_dtype = @backingInt(y_dtype), .n = @intCast(w.n), .sk = @intCast(p.sk), .m = @intCast(m), .k = @intCast(k), .o_stride = @intCast(if (o_stride > 0) o_stride else w.n) };
+-            zat += zBytes(w, m);
++            g.l[i] = .{ .xh = slot_xh, .t = w.trellis, .stride_k = @intCast(w.stride_k), .stride_nb = @intCast(w.stride_nb), .svh = w.svh, .bias = w.bias, .y = y, .z = if (sk > 1) zat else 0, .counters = cat, .y_dtype = @backingInt(y_dtype), .n = @intCast(w.n), .sk = @intCast(sk), .m = @intCast(m), .k = @intCast(k), .o_stride = @intCast(if (o_stride > 0) o_stride else w.n) };
++            zat += if (sk > 1) @as(usize, sk) * m * w.n * 4 else 0;
+             cat += counterBytes(w);
+-            end += @intCast(w.n / 128 * p.sk);
++            end += @intCast(w.n / 128 * sk);
+             g.ends[i] = end;
+         }
+         for (ws.len..3) |i| g.ends[i] = end;
+diff --git a/zig/src/cuda/exl3_experts.zig b/zig/src/cuda/exl3_experts.zig
+index 945e16c..11d9c31 100644
+--- a/zig/src/cuda/exl3_experts.zig
++++ b/zig/src/cuda/exl3_experts.zig
+@@ -313,7 +313,7 @@ pub const Experts = struct {
+         }.f;
+         const ws = prompt.widths(l);
+         const m8 = rows <= 8;
+-        const gu_m8 = if (is_mul1) rows <= 2 else rows <= 4;
++        const gu_m8 = if (is_mul1) (rows <= 2 or (w <= 768 and rows >= 6 and rows <= 8)) else rows <= 4;
+         const gu_fixed = fixedFn(e, l.codebook, ws.gu, gu_m8);
+         const dn_fixed = fixedFn(e, l.codebook, ws.d, m8);
+         if (x_dtype != .bf16 or gu_fixed == null) return error.UnsupportedStrided;
+@@ -523,7 +523,7 @@ pub const Experts = struct {
+         }.f;
+         const ws = prompt.widths(l);
+         const m8 = rows <= 8;
+-        const gu_m8 = if (is_mul1) rows <= 2 else rows <= 4;
++        const gu_m8 = if (is_mul1) (rows <= 2 or (w <= 768 and rows >= 6 and rows <= 8)) else rows <= 4;
+         const gu_fixed = fixedFn(e, l.codebook, ws.gu, gu_m8);
+         const dn_fixed = fixedFn(e, l.codebook, ws.d, m8);
+         const shared_rot = l.shared_input and x_dtype == .bf16 and gu_fixed != null;
+diff --git a/zig/src/cuda/roce.zig b/zig/src/cuda/roce.zig
+index 1dbf21c..f51aae5 100644
+--- a/zig/src/cuda/roce.zig
++++ b/zig/src/cuda/roce.zig
+@@ -24,6 +24,8 @@ pub const firstUnreachable = layout.firstUnreachable;
+ 
+ const max_peers = max_world - 1;
+ const send_depth = 256;
++const signal_every: u32 = 16; // signal one flag WR per 16 gathers (32 WRs/QP); keeps SQ <= 128/256 with minimal CQE traffic
++const single_hca_bytes: u32 = 32 << 10; // <= 32 KiB uses HCA 0 only (avoids 2-HCA doorbell/tail latency; matches SINGLE_HCA_PACKS)
+ const port_num: u8 = 1;
+ const threads = 512;
+ const max_blocks = 8; // the largest grid; smaller shards launch fewer (a power of two)
+@@ -77,6 +79,7 @@ const Hca = struct {
+     lid: u16 = 0,
+     mtu: u32 = 0,
+     outstanding: u32 = 0, // signalled writes posted on this HCA's queue pairs and not yet drained
++    since_signal: u32 = 0, // unsignalled gathers posted on this HCA since the last signalled write
+ };
+ 
+ pub const Gather = struct {
+@@ -390,22 +393,26 @@ pub const Gather = struct {
+         const peers: u32 = @as(u32, g.world) - 1;
+         const base = @intFromPtr(g.region.bytes.ptr);
+         const packs = nbytes / 16;
++        const active_hca: u32 = if (nbytes <= single_hca_bytes) 1 else g.n_hca;
++        const max_out: u32 = @max(peers, (send_depth / (4 * signal_every)) * peers);
+         var seq_copy: u32 = seq;
+         var offset: u64 = 0;
+-        for (0..g.n_hca) |h| {
++        for (0..active_hca) |h| {
+             const x = &g.hcas[h];
+-            while (x.outstanding + peers > send_depth / 4) {
++            while (x.outstanding + peers > max_out) {
+                 try g.drain(h);
+                 if (!g.running.load(.monotonic)) return error.ProxyFailed;
+             }
+-            var n = packs / g.n_hca;
+-            if (h < packs % g.n_hca) n += 1;
++            const sig = x.since_signal + 1 >= signal_every;
++            const flag_flags: u32 = if (sig) (verbs.send_signaled | verbs.send_inline) else verbs.send_inline;
++            var n = packs / active_hca;
++            if (h < packs % active_hca) n += 1;
+             const bytes: u32 = n * 16;
+             for (0..g.world) |r| if (r != g.rank) {
+                 const p = peerIndex(g.rank, r);
+                 const me = peerIndex(r, g.rank);
+                 var flag_sge: verbs.Sge = .{ .addr = @intFromPtr(&seq_copy), .length = 4, .lkey = 0 };
+-                var flag: verbs.SendWr = .{ .wr_id = r, .sg_list = &flag_sge, .num_sge = 1, .opcode = verbs.wr_rdma_write, .send_flags = verbs.send_signaled | verbs.send_inline, .remote_addr = g.peer_addr[p] + g.layout.flagAt(slot, me, h, g.n_hca), .rkey = g.peer_rkey[p][h] };
++                var flag: verbs.SendWr = .{ .wr_id = r, .sg_list = &flag_sge, .num_sge = 1, .opcode = verbs.wr_rdma_write, .send_flags = flag_flags, .remote_addr = g.peer_addr[p] + g.layout.flagAt(slot, me, h, g.n_hca), .rkey = g.peer_rkey[p][h] };
+                 var data_sge: verbs.Sge = .{ .addr = base + g.layout.send + slot * g.layout.slot_bytes + offset, .length = bytes, .lkey = x.mr.?.lkey };
+                 var data: verbs.SendWr = .{ .wr_id = r, .next = &flag, .sg_list = &data_sge, .num_sge = 1, .opcode = verbs.wr_rdma_write, .remote_addr = g.peer_addr[p] + g.layout.recvAt(slot, me) + offset, .rkey = g.peer_rkey[p][h] };
+                 var bad: ?*verbs.SendWr = null;
+@@ -415,11 +422,11 @@ pub const Gather = struct {
+                     g.fail("ibv_post_send (to rank {d}): {d}", .{ r, rc });
+                     return error.ProxyFailed;
+                 }
+-                x.outstanding += 1;
++                if (sig) x.outstanding += 1;
+             };
++            x.since_signal = if (sig) 0 else x.since_signal + 1;
+             offset += bytes;
+         }
+-        for (0..g.n_hca) |h| try g.drain(h);
+     }
+ 
+     /// The proxy: spins on the doorbell and posts each sequence in order (a missed one from its slot's size).
+@@ -430,11 +437,13 @@ pub const Gather = struct {
+             const seq = @atomicLoad(u32, &c[layout.c_seq], .acquire);
+             if (seq == g.last_seq) {
+                 idle += 1;
+-                if (idle % 64 == 0) for (0..g.n_hca) |h| g.drain(h) catch {
+-                    g.failed.store(true, .release);
+-                    return;
++                if (idle == 16 or idle % 256 == 0) for (0..g.n_hca) |h| {
++                    if (g.hcas[h].outstanding > 0) g.drain(h) catch {
++                        g.failed.store(true, .release);
++                        return;
++                    };
+                 };
+-                if (idle >= idle_spins) nap.pause();
++                if (idle >= idle_spins) nap.pause() else if (idle >= 10_000) std.atomic.spinLoopHint();
+                 continue;
+             }
+             idle = 0;
+@@ -476,7 +485,8 @@ pub const Gather = struct {
+     pub fn gather(g: *Gather, stream: abi.Stream, send: abi.DevicePtr, recv: abi.DevicePtr, bytes: usize) !void {
+         if (send % 16 != 0 or recv % 16 != 0) return error.Misaligned;
+         const packs = bytes / 16;
+-        const need = @max(1, std.math.divCeil(usize, packs, 2 * threads) catch unreachable);
++        // Single-block fast path up to 64 KiB (4096 packs = 8 packs/thread @ 512 threads): zero cross-SM atomics/fences.
++        const need = @max(1, std.math.divCeil(usize, packs, 8 * threads) catch unreachable);
+         const grid: u32 = @intCast(@min(std.math.ceilPowerOfTwo(usize, need) catch max_blocks, max_blocks));
+         const klass: i32 = @intCast(std.math.log2_int(u32, grid));
+         const base = g.region_dev;
+diff --git a/zig/src/families/glm/cuda_forward.zig b/zig/src/families/glm/cuda_forward.zig
+index be724d4..eba12da 100644
+--- a/zig/src/families/glm/cuda_forward.zig
++++ b/zig/src/families/glm/cuda_forward.zig
+@@ -654,6 +654,15 @@ pub fn exl3AtomicSyOn() bool {
+                     const m = l.ffn.moe;
+                     try moe.body(f.moeKernels(), f.stream, m, r.b.moe, r.b.normed, c.hidden, R, r.b.prefill);
+                     try moe.fillShared(f.moeKernels(), f.stream, m, r.b.moe, r.b.normed, c.hidden, 0, R);
++                } else if (!fuse_hc and !r.b.prefill and r.w.share.world > 1 and l.ffn == .moe) {
++                    // TP>=2 decode: run shared expert before routed experts so L2-prefetched shared_gu/shared_down + router
++                    // (~9.3 MiB total) hit GB10's 24 MiB L2 before routed expert weights (47-150 MiB) evict them. Bit-identical.
++                    const stamp = prof_mod.span(f.prof, f.stream, .ffn);
++                    defer stamp.end();
++                    const m = l.ffn.moe;
++                    try moe.fillShared(f.moeKernels(), f.stream, m, r.b.moe, r.b.normed, c.hidden, 0, R);
++                    try moe.body(f.moeKernels(), f.stream, m, r.b.moe, r.b.normed, c.hidden, R, false);
++                    try moe.combineOnly(f.moeKernels(), f.stream, m, r.b.moe, 0, R, false, slot(r, R));
+                 } else {
+                     try f.ffnOut(r, l, R, slot(r, R), !dense_bf16_g);
+                 }
+diff --git a/zig/src/families/glm/cuda_l2pf.zig b/zig/src/families/glm/cuda_l2pf.zig
+index c330c3b..f46af93 100644
+--- a/zig/src/families/glm/cuda_l2pf.zig
++++ b/zig/src/families/glm/cuda_l2pf.zig
+@@ -117,7 +117,8 @@ fn sources(l: weights.Layer, site: Site) Sources {
+         .f => switch (l.ffn) {
+             .moe => |m| {
+                 s.add(m.router);
+-                s.proj(m.shared_gu); // read after the routed experts, which no table holds (the router picks them)
++                s.proj(m.shared_gu);
++                s.proj(m.shared_down);
+             },
+             .dense => |m| switch (m.w) {
+                 .nvfp4 => |x| {
+@@ -148,12 +149,31 @@ pub fn take(sizes: []const u64, budget: u64, out: []u64) void {
+ 
+ /// Every site's rows of (address, bytes) from `bufs`, the weights' allocations; false when a source starts none.
+ pub fn table(gpa: std.mem.Allocator, bufs: []const cuda.DeviceBuffer, layers: []const weights.Layer, budget: u64, rows: *std.ArrayList([2]i64), spans: []Span) !bool {
++    return tableWithHead(gpa, bufs, layers, null, budget, rows, spans);
++}
++
++/// Same as `table`, optionally prefetching the final `head` projection on the last layer's `Site.n`.
++pub fn tableWithHead(gpa: std.mem.Allocator, bufs: []const cuda.DeviceBuffer, layers: []const weights.Layer, head: ?projection.Proj, budget: u64, rows: *std.ArrayList([2]i64), spans: []Span) !bool {
+     std.debug.assert(spans.len == layers.len * 3);
+     for (layers, 0..) |_, j| for ([_]Site{ .n, .f, .o }) |site| {
+         const sp = &spans[j * 3 + @backingInt(site)];
+         sp.* = .{ .at = @intCast(rows.items.len) };
+-        if (site == .n and j + 1 == layers.len) continue; // the last layer's next is the head
+-        const src = sources(layers[if (site == .n) j + 1 else j], site);
++        var src: Sources = .{};
++        var site_budget = budget;
++        if (site == .n and j + 1 == layers.len) {
++            if (head) |h| {
++                src.proj(h);
++                if (h == .exl3) site_budget = @min(budget, 6 << 20);
++            } else continue;
++        } else {
++            const next_l = layers[if (site == .n) j + 1 else j];
++            src = sources(next_l, site);
++            // Native EXL3 KDA qkv reads 3 split matrices concurrently: 6 MiB fits inside the ~25 us gather_b bubble
++            // without colliding with kda.qkv (-0.17 ms kda, -0.17 ms gather_b), while MLA/MoE keep the full budget.
++            if (site == .n and next_l.mixer == .kda and next_l.mixer.kda.proj == .split and next_l.mixer.kda.proj.split.qkv == .exl3) {
++                site_budget = @min(budget, 6 << 20);
++            }
++        }
+         var sizes: [max_sources]u64 = undefined;
+         for (src.ptrs[0..src.len], sizes[0..src.len]) |p, *n| n.* = for (bufs) |b| {
+             if (b.ptr == p) break b.len;
+@@ -162,7 +182,7 @@ pub fn table(gpa: std.mem.Allocator, bufs: []const cuda.DeviceBuffer, layers: []
+             return false;
+         };
+         var got: [max_sources]u64 = undefined;
+-        take(sizes[0..src.len], budget, got[0..src.len]);
++        take(sizes[0..src.len], site_budget, got[0..src.len]);
+         for (src.ptrs[0..src.len], got[0..src.len]) |p, b| if (b > 0) {
+             try rows.append(gpa, .{ @intCast(p), @intCast(b) });
+             sp.rows += 1;
+@@ -194,7 +214,7 @@ pub const L2pf = struct {
+         errdefer gpa.free(spans);
+         var host: std.ArrayList([2]i64) = .empty;
+         defer host.deinit(gpa);
+-        if (!try table(gpa, w.buffers.items, w.layers, @as(u64, o.mb) << 20, &host, spans)) {
++        if (!try tableWithHead(gpa, w.buffers.items, w.layers, w.head, @as(u64, o.mb) << 20, &host, spans)) {
+             gpa.free(spans);
+             return null;
+         }
+@@ -335,6 +355,7 @@ test "the table: each site's sources in its matmuls' order, site n from the next
+     e.ffn = .{ .moe = undefined };
+     e.ffn.moe.router = 0x5000_0000;
+     e.ffn.moe.shared_gu = .{ .fp8g = .{ .mode = .fp8g, .codes = 0xb000_0000, .scales = 0x8000_0000, .n = 64, .k = 64, .npad = 64 } };
++    e.ffn.moe.shared_down = .{ .bf16 = 0 };
+     const MiB = 1 << 20;
+     var bufs = [_]cuda.DeviceBuffer{
+         .{ .d = undefined, .ptr = 0x1000_0000, .len = 1 * MiB },
+diff --git a/zig/src/families/glm/cuda_moe.zig b/zig/src/families/glm/cuda_moe.zig
+index d885414..13c5918 100644
+--- a/zig/src/families/glm/cuda_moe.zig
++++ b/zig/src/families/glm/cuda_moe.zig
+@@ -121,6 +121,11 @@ pub fn fillShared(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64,
+ /// moe_block's fill of rows lo..hi: shared expert into the last slot, slot sum into out fp32 (any range, same bits).
+ pub fn fill(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, lo: usize, hi: usize, prompt: bool, out: u64) !void {
+     try fillShared(k, stream, l, s, x, x_stride, lo, hi);
++    return combineOnly(k, stream, l, s, lo, hi, prompt, out);
++}
++
++/// Slot sum of routed `s.ey` and precomputed shared `s.sy` into `out` fp32 (same bits as `fill`).
++pub fn combineOnly(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, lo: usize, hi: usize, prompt: bool, out: u64) !void {
+     const stamp = prof_mod.span(k.prof, stream, .shared_expert);
+     defer stamp.end();
+     const d = l.routed.dims;
+diff --git a/zig/src/families/glm/dflash.zig b/zig/src/families/glm/dflash.zig
+index af1c739..bcb11cd 100644
+--- a/zig/src/families/glm/dflash.zig
++++ b/zig/src/families/glm/dflash.zig
+@@ -183,6 +183,7 @@ pub const Drafter = struct {
+     tk: u64 = 0,
+     gtk: u64 = 0,
+     gtk128: u64 = 0,
++    gpack: u64 = 0, // TP=2 combined [gtk | gtk128] gather buffer (saves 1 RoCE round-trip + 1 D2H transfer)
+     pv: u64 = 0,
+     pi: u64 = 0,
+     pm: u64 = 0,
+@@ -380,6 +381,22 @@ pub const Drafter = struct {
+                 const c128_len = S * RERANK_POS * RERANK_CW;
+                 @memcpy(std.mem.sliceAsBytes(dr.cand128[0..c128_len]), hb.bytes[mo.gtk128..][0 .. c128_len * 4]);
+                 @memcpy(std.mem.sliceAsBytes(dr.gh[0 .. m_sel * RANK]), hb.bytes[mo.g..][0 .. m_sel * RANK * 4]);
++            } else if (dr.world == 2) {
++                const nw = m_sel * CW;
++                const nw128 = S * RERANK_POS * RERANK_CW;
++                const pack_n = nw + nw128;
++                var gpack_buf: [2 * (MAX_M * CW + MAX_S * RERANK_POS * RERANK_CW)]i32 = undefined;
++                try cuda.memory.download(e.d, dr.gpack, std.mem.sliceAsBytes(gpack_buf[0 .. 2 * pack_n]));
++                @memcpy(dr.cand[0..nw], gpack_buf[0..nw]);
++                @memcpy(dr.cand[nw .. 2 * nw], gpack_buf[pack_n .. pack_n + nw]);
++                @memcpy(dr.cand128[0..nw128], gpack_buf[nw .. nw + nw128]);
++                @memcpy(dr.cand128[nw128 .. 2 * nw128], gpack_buf[pack_n + nw .. 2 * pack_n]);
++                if (dr.hbuf) |hb| {
++                    const mo = mappedLayout(dr.world);
++                    @memcpy(std.mem.sliceAsBytes(dr.gh[0 .. m_sel * RANK]), hb.bytes[mo.g..][0 .. m_sel * RANK * 4]);
++                } else {
++                    try cuda.memory.download(e.d, dr.g, std.mem.sliceAsBytes(dr.gh[0 .. m_sel * RANK]));
++                }
+             } else {
+                 try cuda.memory.download(e.d, dr.gtk, std.mem.sliceAsBytes(dr.cand[0..cand_len]));
+                 if (dr.world <= 2) {
+diff --git a/zig/src/families/glm/dflash_block.zig b/zig/src/families/glm/dflash_block.zig
+index c95d56c..2c68acc 100644
+--- a/zig/src/families/glm/dflash_block.zig
++++ b/zig/src/families/glm/dflash_block.zig
+@@ -228,22 +228,39 @@ pub fn pass(dr: *Drafter, e: anytype, S: usize, rank0: bool, nch: usize) !void {
+         a.add(dr.pv);
+         a.add(dr.pi);
+         try go(dr.k.top16_part, .{ .x = @intCast(m_out), .y = @intCast(chunks) }, 256, e, &a);
+-        var b: cuda.Args = .{};
+-        b.add(dr.pv);
+-        b.add(dr.pi);
+-        b.add(@as(i32, @intCast(chunks)));
+-        b.add(dr.gtk + (e.share.rank * nw) * 4);
+-        try go(dr.k.top16_merge, .{ .x = @intCast(m_out) }, 256, e, &b);
+-        if (compact and (dr.world > 1 or rank0)) {
+-            const nw128 = S * df.RERANK_POS * df.RERANK_CW;
++        const nw128 = S * df.RERANK_POS * df.RERANK_CW;
++        if (compact and dr.world == 2) {
++            const pack_n = nw + nw128;
++            var b: cuda.Args = .{};
++            b.add(dr.pv);
++            b.add(dr.pi);
++            b.add(@as(i32, @intCast(chunks)));
++            b.add(dr.gpack + (e.share.rank * pack_n) * 4);
++            try go(dr.k.top16_merge, .{ .x = @intCast(m_out) }, 256, e, &b);
+             var c128: cuda.Args = .{};
+             c128.add(dr.pv);
+             c128.add(dr.pi);
+             c128.add(@as(i32, @intCast(chunks)));
+-            c128.add(dr.gtk128 + (e.share.rank * nw128) * 4);
++            c128.add(dr.gpack + (e.share.rank * pack_n + nw) * 4);
+             try go(dr.k.top128_merge, .{ .x = @intCast(S * df.RERANK_POS) }, 512, e, &c128);
+-            if (dr.world > 1) try gather(e, dr.gtk128, nw128 * 4);
++            try gather(e, dr.gpack, pack_n * 4);
++        } else {
++            var b: cuda.Args = .{};
++            b.add(dr.pv);
++            b.add(dr.pi);
++            b.add(@as(i32, @intCast(chunks)));
++            b.add(dr.gtk + (e.share.rank * nw) * 4);
++            try go(dr.k.top16_merge, .{ .x = @intCast(m_out) }, 256, e, &b);
++            if (compact and (dr.world > 1 or rank0)) {
++                var c128: cuda.Args = .{};
++                c128.add(dr.pv);
++                c128.add(dr.pi);
++                c128.add(@as(i32, @intCast(chunks)));
++                c128.add(dr.gtk128 + (e.share.rank * nw128) * 4);
++                try go(dr.k.top128_merge, .{ .x = @intCast(S * df.RERANK_POS) }, 512, e, &c128);
++                if (dr.world > 1) try gather(e, dr.gtk128, nw128 * 4);
++            }
++            try gather(e, dr.gtk, nw * 4);
+         }
+     }
+-    try gather(e, dr.gtk, nw * 4);
+ }
+diff --git a/zig/src/families/glm/dflash_load.zig b/zig/src/families/glm/dflash_load.zig
+index c54ed40..93015e8 100644
+--- a/zig/src/families/glm/dflash_load.zig
++++ b/zig/src/families/glm/dflash_load.zig
+@@ -251,7 +251,7 @@ fn carve(dr: *Drafter, d: *const cuda.Driver, head_n: usize) !void {
+         .{ "c1", C * D * 2 },                                                                    .{ "ctx", C * D * 2 },                      .{ "ckv", C * 2 * KVW * 2 },                              .{ "taps_step", df.STEP_ROWS * df.TAP_ROW },
+         .{ "taps_prefill", dr.tap_rows * df.TAP_ROW },                                           .{ "ids", M * 4 },                          .{ "bpos", M * 4 },                                       .{ "rings", df.MAX_S * 8 },
+         .{ "starts", df.MAX_S * 8 },                                                             .{ "froms", df.MAX_S * 8 },                 .{ "cpos", C * 8 },                                       .{ "crings", C * 8 },
+-        .{ "gtk", @import("dflash_candidates.zig").Layout.init(dr.world, M, df.CW).device * 4 }, .{ "gtk128", dr.world * df.MAX_S * df.RERANK_POS * df.RERANK_CW * 4 }, .{ "pv", M * chunks * df.TOPK * 4 },        .{ "pi", M * chunks * df.TOPK * 4 },                      .{ "pm", M * df.QH * df.CH * 4 },
++        .{ "gtk", @import("dflash_candidates.zig").Layout.init(dr.world, M, df.CW).device * 4 }, .{ "gtk128", dr.world * df.MAX_S * df.RERANK_POS * df.RERANK_CW * 4 }, .{ "gpack", dr.world * (M * df.CW + df.MAX_S * df.RERANK_POS * df.RERANK_CW) * 4 }, .{ "pv", M * chunks * df.TOPK * 4 },        .{ "pi", M * chunks * df.TOPK * 4 },                      .{ "pm", M * df.QH * df.CH * 4 },
+         .{ "pl", M * df.QH * df.CH * 4 },                                                        .{ "pacc", M * df.QH * df.CH * df.HD * 4 },
+     };
+     var at: u64 = 0;

@@ -1,0 +1,306 @@
+diff --git a/zig/kernels/cuda/exl3_experts.cu b/zig/kernels/cuda/exl3_experts.cu
+index b6e03aad0..93b68d0bf 100644
+--- a/zig/kernels/cuda/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_experts.cu
+@@ -1181,11 +1181,18 @@ extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_prompt_rot_in_inter
+ // Pack 4 FP32 values per lane into k16-permuted E4M3 (order [0,1,8,9, 2,3,10,11, 4,5,12,13, 6,7,14,15])
+ // so EXL3 decode matches QMMA.16832 A/B fragments with zero inner-loop shuffles.
+ __device__ __forceinline__ uint32_t pack_k16_perm_e4m3_ex(const float (&v)[4], float inv_s, int lane) {
++#if __CUDA_ARCH__ >= 890
++    uint16_t lo, hi;
++    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(lo) : "f"(v[1] * inv_s), "f"(v[0] * inv_s));
++    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(hi) : "f"(v[3] * inv_s), "f"(v[2] * inv_s));
++    const uint32_t p = (uint32_t)lo | ((uint32_t)hi << 16);
++#else
+     const __nv_fp8_storage_t b0 = __nv_cvt_float_to_fp8(v[0] * inv_s, __NV_SATFINITE, __NV_E4M3);
+     const __nv_fp8_storage_t b1 = __nv_cvt_float_to_fp8(v[1] * inv_s, __NV_SATFINITE, __NV_E4M3);
+     const __nv_fp8_storage_t b2 = __nv_cvt_float_to_fp8(v[2] * inv_s, __NV_SATFINITE, __NV_E4M3);
+     const __nv_fp8_storage_t b3 = __nv_cvt_float_to_fp8(v[3] * inv_s, __NV_SATFINITE, __NV_E4M3);
+     const uint32_t p = (uint32_t)b0 | ((uint32_t)b1 << 8) | ((uint32_t)b2 << 16) | ((uint32_t)b3 << 24);
++#endif
+     const int q = lane & 3, base = lane & ~3;
+     const uint32_t pa = __shfl_sync(0xffffffffu, p, base | (q >> 1));
+     const uint32_t pb = __shfl_sync(0xffffffffu, p, base | ((q >> 1) + 2));
+@@ -1208,22 +1215,18 @@ __device__ __forceinline__ void rot_in_fp8_k4096_slot(
+ #pragma unroll
+     for (int bi = 0; bi < 4; ++bi) {
+         const int col = (warp + bi * 8) * 128 + 4 * lane;
+-        const uint2 s0_2 = *reinterpret_cast<const uint2*>(suh0 + (size_t)e * K + col);
+-        const uint2 s1_2 = *reinterpret_cast<const uint2*>(suh1 + (size_t)e * K + col);
+-        const half* hs0 = reinterpret_cast<const half*>(&s0_2);
+-        const half* hs1 = reinterpret_cast<const half*>(&s1_2);
+-        float vg[4], vu[4];
+-#pragma unroll
+-        for (int j = 0; j < 4; ++j) {
+-            vg[j] = xr_f[bi][j] * __half2float(hs0[j]);
+-            vu[j] = xr_f[bi][j] * __half2float(hs1[j]);
+-        }
++        const uint2 s0_2 = __ldg(reinterpret_cast<const uint2*>(suh0 + (size_t)e * K + col));
++        const uint2 s1_2 = __ldg(reinterpret_cast<const uint2*>(suh1 + (size_t)e * K + col));
++        const float2 g0 = __half22float2(*reinterpret_cast<const half2*>(&s0_2.x));
++        const float2 g1 = __half22float2(*reinterpret_cast<const half2*>(&s0_2.y));
++        const float2 u0 = __half22float2(*reinterpret_cast<const half2*>(&s1_2.x));
++        const float2 u1 = __half22float2(*reinterpret_cast<const half2*>(&s1_2.y));
++        float vg[4] = {xr_f[bi][0] * g0.x, xr_f[bi][1] * g0.y, xr_f[bi][2] * g1.x, xr_f[bi][3] * g1.y};
++        float vu[4] = {xr_f[bi][0] * u0.x, xr_f[bi][1] * u0.y, xr_f[bi][2] * u1.x, xr_f[bi][3] * u1.y};
+         fwht128(vg, lane);
+         fwht128(vu, lane);
+ #pragma unroll
+         for (int j = 0; j < 4; ++j) {
+-            vg[j] *= HAD_SCALE;
+-            vu[j] *= HAD_SCALE;
+             bg[bi][j] = vg[j];
+             bu[bi][j] = vu[j];
+             amax_g = fmaxf(amax_g, fabsf(vg[j]));
+@@ -1245,10 +1248,10 @@ __device__ __forceinline__ void rot_in_fp8_k4096_slot(
+             mu = fmaxf(mu, __shfl_xor_sync(0xffffffffu, mu, off));
+         }
+         if (lane == 0) {
+-            const float sc_g = fmaxf(mg, 1e-12f) / 448.0f;
+-            const float sc_u = fmaxf(mu, 1e-12f) / 448.0f;
+-            sm_g[0] = 1.0f / sc_g;
+-            sm_u[0] = 1.0f / sc_u;
++            const float sc_g = fmaxf(mg * HAD_SCALE, 1e-12f) / 448.0f;
++            const float sc_u = fmaxf(mu * HAD_SCALE, 1e-12f) / 448.0f;
++            sm_g[0] = HAD_SCALE / sc_g;
++            sm_u[0] = HAD_SCALE / sc_u;
+             xgu_sc[(size_t)dst_idx * 2 + 0] = sc_g;
+             xgu_sc[(size_t)dst_idx * 2 + 1] = sc_u;
+         }
+@@ -1275,21 +1278,23 @@ extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_prompt_rot_in_inter
+     qmm_frag::grid_wait();
+     const int row = blockIdx.x;
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+-    __shared__ float sm_g[8], sm_u[8];
++    __shared__ float sm_g[2][8], sm_u[2][8];
+     float xr_f[4][4];
+ #pragma unroll
+     for (int bi = 0; bi < 4; ++bi) {
+         const int col = (warp + bi * 8) * 128 + 4 * lane;
+         const uint2 xr2 = *reinterpret_cast<const uint2*>(x + (size_t)row * x_stride + col);
+-        const __nv_bfloat16* xr = reinterpret_cast<const __nv_bfloat16*>(&xr2);
+-#pragma unroll
+-        for (int j = 0; j < 4; ++j) xr_f[bi][j] = __bfloat162float(xr[j]);
++        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xr2.x));
++        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xr2.y));
++        xr_f[bi][0] = f0.x; xr_f[bi][1] = f0.y; xr_f[bi][2] = f1.x; xr_f[bi][3] = f1.y;
+     }
++    int buf_i = 0;
+     for (int slot = 0; slot < top_k; ++slot) {
+         const int p_src = row * pick_stride + slot;
+         const int e = pick[p_src];
+         if (e < 0 || e >= experts) continue;
+-        rot_in_fp8_k4096_slot(xr_f, e, out_pos[p_src], suh0, suh1, xgu8, xgu_sc, K, warp, lane, sm_g, sm_u);
++        rot_in_fp8_k4096_slot(xr_f, e, out_pos[p_src], suh0, suh1, xgu8, xgu_sc, K, warp, lane, sm_g[buf_i], sm_u[buf_i]);
++        buf_i ^= 1;
+     }
+ }
+ 
+diff --git a/zig/kernels/cuda/exl3_linear.cu b/zig/kernels/cuda/exl3_linear.cu
+index 49aea8778..6a9b47ae5 100644
+--- a/zig/kernels/cuda/exl3_linear.cu
++++ b/zig/kernels/cuda/exl3_linear.cu
+@@ -181,11 +181,18 @@ struct RotGroupFp8Args {
+ };
+ 
+ __device__ __forceinline__ uint32_t pack_k16_perm_e4m3_lin(const float (&v)[4], float inv_s, int lane) {
++#if __CUDA_ARCH__ >= 890
++    uint16_t lo, hi;
++    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(lo) : "f"(v[1] * inv_s), "f"(v[0] * inv_s));
++    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(hi) : "f"(v[3] * inv_s), "f"(v[2] * inv_s));
++    const uint32_t p = (uint32_t)lo | ((uint32_t)hi << 16);
++#else
+     const __nv_fp8_storage_t b0 = __nv_cvt_float_to_fp8(v[0] * inv_s, __NV_SATFINITE, __NV_E4M3);
+     const __nv_fp8_storage_t b1 = __nv_cvt_float_to_fp8(v[1] * inv_s, __NV_SATFINITE, __NV_E4M3);
+     const __nv_fp8_storage_t b2 = __nv_cvt_float_to_fp8(v[2] * inv_s, __NV_SATFINITE, __NV_E4M3);
+     const __nv_fp8_storage_t b3 = __nv_cvt_float_to_fp8(v[3] * inv_s, __NV_SATFINITE, __NV_E4M3);
+     const uint32_t p = (uint32_t)b0 | ((uint32_t)b1 << 8) | ((uint32_t)b2 << 16) | ((uint32_t)b3 << 24);
++#endif
+     const int q = lane & 3, base = lane & ~3;
+     const uint32_t pa = __shfl_sync(0xffffffffu, p, base | (q >> 1));
+     const uint32_t pb = __shfl_sync(0xffffffffu, p, base | ((q >> 1) + 2));
+@@ -208,15 +215,15 @@ extern "C" __global__ void tf_exl3_rot_in_fp8(RotInFp8Args a) {
+         const int blk = warp + bi * nwarps;
+         if (blk < nblks) {
+             const int col = blk * 128 + 4 * lane;
+-            float v[4], s[4];
++            float v[4];
+             load4(a.x, a.x_dtype, (size_t)row * a.k + col, v);
+-            load4(a.suh, F16, col, s);
+-#pragma unroll
+-            for (int j = 0; j < 4; ++j) v[j] *= s[j];
++            const uint2 s2 = __ldg(reinterpret_cast<const uint2*>(a.suh + col));
++            const float2 s0 = __half22float2(*reinterpret_cast<const half2*>(&s2.x));
++            const float2 s1 = __half22float2(*reinterpret_cast<const half2*>(&s2.y));
++            v[0] *= s0.x; v[1] *= s0.y; v[2] *= s1.x; v[3] *= s1.y;
+             fwht128(v, lane);
+ #pragma unroll
+             for (int j = 0; j < 4; ++j) {
+-                v[j] *= HAD_SCALE;
+                 buf[bi][j] = v[j];
+                 amax = fmaxf(amax, fabsf(v[j]));
+             }
+@@ -231,8 +238,8 @@ extern "C" __global__ void tf_exl3_rot_in_fp8(RotInFp8Args a) {
+         float m = (lane < nwarps) ? sm[lane] : 0.0f;
+         for (int off = 8; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
+         if (lane == 0) {
+-            const float sc = fmaxf(m, 1e-12f) / 448.0f;
+-            sm[0] = 1.0f / sc;
++            const float sc = fmaxf(m * HAD_SCALE, 1e-12f) / 448.0f;
++            sm[0] = HAD_SCALE / sc;
+             a.xsc[row] = sc;
+         }
+     }
+@@ -271,14 +278,13 @@ extern "C" __global__ void tf_exl3_rot_group_fp8(RotGroupFp8Args a) {
+             const int blk = warp + bi * nwarps;
+             if (blk < nblks) {
+                 const int col = blk * 128 + 4 * lane;
+-                float s[4], v[4];
+-                load4(a.suh[g], F16, col, s);
+-#pragma unroll
+-                for (int j = 0; j < 4; ++j) v[j] = xbuf[bi][j] * s[j];
++                const uint2 s2 = __ldg(reinterpret_cast<const uint2*>(a.suh[g] + col));
++                const float2 s0 = __half22float2(*reinterpret_cast<const half2*>(&s2.x));
++                const float2 s1 = __half22float2(*reinterpret_cast<const half2*>(&s2.y));
++                float v[4] = {xbuf[bi][0] * s0.x, xbuf[bi][1] * s0.y, xbuf[bi][2] * s1.x, xbuf[bi][3] * s1.y};
+                 fwht128(v, lane);
+ #pragma unroll
+                 for (int j = 0; j < 4; ++j) {
+-                    v[j] *= HAD_SCALE;
+                     buf[bi][j] = v[j];
+                     amax = fmaxf(amax, fabsf(v[j]));
+                 }
+@@ -292,8 +298,8 @@ extern "C" __global__ void tf_exl3_rot_group_fp8(RotGroupFp8Args a) {
+             float m = (lane < nwarps) ? sm[lane] : 0.0f;
+             for (int off = 8; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
+             if (lane == 0) {
+-                const float sc = fmaxf(m, 1e-12f) / 448.0f;
+-                sm[0] = 1.0f / sc;
++                const float sc = fmaxf(m * HAD_SCALE, 1e-12f) / 448.0f;
++                sm[0] = HAD_SCALE / sc;
+                 a.xsc[g][row] = sc;
+             }
+         }
+diff --git a/zig/src/cuda/exl3.zig b/zig/src/cuda/exl3.zig
+index cfde70958..7788a87d1 100644
+--- a/zig/src/cuda/exl3.zig
++++ b/zig/src/cuda/exl3.zig
+@@ -610,7 +610,7 @@ pub const Pfdense = struct {
+ 
+     fn launchPreRotFp8(p: *const Pfdense, s: Stream, w: Weight, m: usize, y: u64, out_type: c_int, o_stride: usize, x8: u64, xsc: u64, pdl: bool) !void {
+         if (!supports(w) or m == 0 or x8 == 0 or xsc == 0) return error.Exl3Shape;
+-        const use_256 = pfdFp8_256On() and w.k >= 4096 and ((m >= 3072 and w.n >= 1024) or (m >= 2048 and w.n >= 6144));
++        const use_256 = pfdFp8_256On() and w.k >= 4096 and ((m >= 3072 and w.n >= 4096) or (m >= 2048 and w.n >= 6144) or (m >= 512 and w.n >= 12288));
+         const fn_k = if (use_256)
+             (if (w.halves == 10) p.fn_fp8_256_k10 else p.fn_fp8_256_k12)
+         else
+@@ -621,7 +621,7 @@ pub const Pfdense = struct {
+             (if (w.halves == 10) 43008 else 45056);
+         const bm: usize = if (use_256) 256 else 128;
+         const threads: u32 = if (use_256) 512 else 256;
+-        const group: c_int = if (w.n >= 16384 or (m <= 2048 and w.n >= 11264)) 8 else if (w.n >= 4096) 4 else 1;
++        const group: c_int = if (w.n >= 16384 or (m <= 2048 and w.n >= 11264)) 8 else if (use_256 and m >= 3072 and w.n == 4096 and w.k == 4096) 2 else if (w.n >= 2048) 4 else 1;
+         var args: launch_.Args = .{};
+         args.add(ArgsC{
+             .xh = x8,
+diff --git a/zig/src/families/glm/cuda_forward.zig b/zig/src/families/glm/cuda_forward.zig
+index d1f7bbb9c..3daada3c7 100644
+--- a/zig/src/families/glm/cuda_forward.zig
++++ b/zig/src/families/glm/cuda_forward.zig
+@@ -616,17 +616,33 @@ pub fn exl3AtomicSyOn() bool {
+             try f.exchangePieces(p, j, .mixer, cut);
+             const sent_m = try f.gluePiecesBegin(p, j, .mixer, cut);
+             const p0_shared = overlap and layers[j].ffn == .moe and usePiecedAtomicSy(layers[j], R, true) and !f.useSharedInFfn(layers[j], R, true);
++            const p0_dense = overlap and layers[j].ffn == .dense;
+             if (p0_shared) {
+                 try f.awaitSharedPiece(p, j, .mixer, sent_m, 0);
+                 prof_mod.context(f.prof, j, 0, .ffn);
+                 const r = f.ranks[0];
+                 try moe.fillShared(f.moeKernels(), f.stream, r.w.layers[j].ffn.moe, r.b.moe, r.b.normed, r.w.config.hidden, cut[0][0], cut[0][1]);
+                 try f.awaitSharedFrom(p, j, .mixer, sent_m, 1, cut.len);
++            } else if (p0_dense) {
++                try f.awaitSharedPiece(p, j, .mixer, sent_m, 0);
++                prof_mod.context(f.prof, j, 0, .ffn);
++                const r = f.ranks[0];
++                const stamp = prof_mod.span(f.prof, f.stream, .ffn);
++                try mlp.bodyRange(f.mlpKernels(), f.stream, r.w.layers[j].ffn.dense, r.b.dense, r.b.normed, r.w.config.hidden, cut[0][0], cut[0][1], true);
++                stamp.end();
++                try f.awaitSharedFrom(p, j, .mixer, sent_m, 1, cut.len);
+             } else {
+                 try f.awaitSharedFrom(p, j, .mixer, sent_m, 0, cut.len);
+             }
+             prof_mod.context(f.prof, j, null, .ffn);
+-            for (f.ranks) |r| try f.ffn(r, r.w.layers[j], R, null);
++            if (p0_dense) {
++                const r = f.ranks[0];
++                const stamp = prof_mod.span(f.prof, f.stream, .ffn);
++                try mlp.bodyRange(f.mlpKernels(), f.stream, r.w.layers[j].ffn.dense, r.b.dense, r.b.normed, r.w.config.hidden, cut[0][1], R, true);
++                stamp.end();
++            } else {
++                for (f.ranks) |r| try f.ffn(r, r.w.layers[j], R, null);
++            }
+             try f.exchangePiecesOpt(p, j, .ffn, cut, p0_shared);
+             const sent_f = try f.gluePiecesBegin(p, j, .ffn, cut);
+             if (f.taps) |t| try f.tapPieces(t, j, cut);
+diff --git a/zig/src/families/glm/cuda_mlp.zig b/zig/src/families/glm/cuda_mlp.zig
+index 35b798ab7..846357209 100644
+--- a/zig/src/families/glm/cuda_mlp.zig
++++ b/zig/src/families/glm/cuda_mlp.zig
+@@ -55,35 +55,46 @@ pub fn fill(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, lo: usize, hi
+     return fillOut(k, stream, l, s, lo, hi, prompt, out, true);
+ }
+ 
+-/// The block up to its down projection: [gate | up] and SwiGLU into s.act.
+-pub fn body(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, rows: usize, prompt: bool) !void {
++/// The block up to its down projection: [gate | up] and SwiGLU into s.act for rows lo..hi.
++pub fn bodyRange(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, lo: usize, hi: usize, prompt: bool) !void {
++    const rows = hi - lo;
++    if (rows == 0) return;
+     const w = l.width;
++    const x_off = x + lo * x_stride * 2;
++    const gu_off = s.gu + lo * 2 * w * 2;
++    const act_off = s.act + lo * w * 2;
++    const xs_off = s.xs_act + lo * (w / 64) * 4;
+     const q = switch (l.w) {
+         .nvfp4 => |q| q,
+         .bf16 => |b| { // [gate | up] in one matmul, as the shared expert's
+-            try b16.matmul(k.set, stream, x, x_stride, b.gu, s.gu, s.mm_part, rows, 2 * w, l.dims, false);
+-            return glue.swiglu(k.set, stream, s.gu, s.act, s.xs_act, l.limit, rows, w);
++            try b16.matmul(k.set, stream, x_off, x_stride, b.gu, gu_off, s.mm_part, rows, 2 * w, l.dims, false);
++            return glue.swiglu(k.set, stream, gu_off, act_off, xs_off, l.limit, rows, w);
+         },
+         .mxfp8 => |m| { // [gate | up] stacked on the lane, its rows straight into s.gu
+-            try projection.matmul(k.set, stream, .{ .mxfp8 = m.gu }, x, x_stride, s.gu, s.mm_part, rows, 2 * w, l.dims, false);
+-            return glue.swiglu(k.set, stream, s.gu, s.act, s.xs_act, l.limit, rows, w);
++            try projection.matmul(k.set, stream, .{ .mxfp8 = m.gu }, x_off, x_stride, gu_off, s.mm_part, rows, 2 * w, l.dims, false);
++            return glue.swiglu(k.set, stream, gu_off, act_off, xs_off, l.limit, rows, w);
+         },
+         .proj => |m| {
+-            try projection.matmul(k.set, stream, m.gu, x, x_stride, s.gu, s.mm_part, rows, 2 * w, l.dims, false);
+-            return glue.swiglu(k.set, stream, s.gu, s.act, s.xs_act, l.limit, rows, w);
++            try projection.matmul(k.set, stream, m.gu, x_off, x_stride, gu_off, s.mm_part, rows, 2 * w, l.dims, false);
++            return glue.swiglu(k.set, stream, gu_off, act_off, xs_off, l.limit, rows, w);
+         },
+     };
+     for ([_]cuda.qmmf.Weight{ q.gate, q.up }, 0..) |proj, j| {
+         // Fp4Linear(out=a column slice): the rows computed contiguous, then copied into their half of each row
+-        try mm(k, stream, proj, x, x_stride, rows, s.tmp, false, prompt);
++        try mm(k, stream, proj, x_off, x_stride, rows, s.tmp, false, prompt);
+         var a: cuda.Args = .{};
+         a.add(s.tmp);
+         a.add(@as(c_longlong, @intCast(w * 2)));
+-        a.add(s.gu + j * w * 2);
++        a.add(gu_off + j * w * 2);
+         a.add(@as(c_longlong, @intCast(2 * w * 2)));
+         a.add(@as(c_int, @intCast(rows)));
+         a.add(@as(c_int, @intCast(w * 2)));
+         try cuda_pdl.launch(k.copy_rows, .{ .grid = .{ .x = @intCast((rows * w * 2 + 255) / 256) }, .block = .{ .x = 256 } }, stream, &a);
+     }
+-    try glue.swiglu(k.set, stream, s.gu, s.act, s.xs_act, l.limit, rows, w);
++    try glue.swiglu(k.set, stream, gu_off, act_off, xs_off, l.limit, rows, w);
++}
++
++/// The block up to its down projection: [gate | up] and SwiGLU into s.act.
++pub fn body(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, rows: usize, prompt: bool) !void {
++    return bodyRange(k, stream, l, s, x, x_stride, 0, rows, prompt);
+ }

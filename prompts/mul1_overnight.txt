@@ -1,0 +1,41 @@
+## Context Reset: Active Target is EXL3 `mul1` (2.5bpw Routed + Native 5/6-bit Dense/Attn/Head)
+
+IMPORTANT: `handoff_v15.md` is historical context from the prior `mcg` 2.33bpw (`DENSE=q8`, `HEAD=q8`) campaign (patches `0001`–`0054`). Its "exhausted" verdict applies ONLY to `mcg`, NOT to the new `mul1` path.
+If the input handoff is `handoff_v15.md`, start by establishing a fresh `mul1` baseline against the currently live `glm53-spark` container (`scripts/local.sh` -> `GLM-5.3-Flash-EXL3-2.5bpw`, patches `0055`–`0058`). If the input handoff is `v16+` (already `mul1`), continue chaining from it.
+
+## Primary Objective
+
+Maximize **both DECODE tok/s and PREFILL tok/s** on this single NVIDIA DGX Spark (`GB10`, `sm_121`, `TP=1`, 128 GB unified LPDDR5X) for the `mul1` 2.5bpw checkpoint:
+
+1. **Decode (Priority #1):**
+   - Non-greedy **prose** at `temperature=0.7` (and check `T=1.0` for regression) across **C=1**, **C=2**, **C=4**, and **long-context (8K–32K)**, across 3–5 seeds/trials to control sampling variance.
+   - Non-greedy **code** decode (`T=0.7`).
+   - Always report acceptance-invariant step latencies (`w1..w9`, `sh2..sh36`, `draft S1..S4`) alongside end-to-end tok/s and `E[committed]`.
+2. **Prefill (Priority #2 — Co-Equal Target):**
+   - Prompt throughput (tok/s and TTFT) across **4K, 8K, 16K, 32K, 64K+** contexts.
+   - Profile per-stage prefill time (native 5/6-bit `pfdense_k10`/`k12`, `mul1` routed experts `gu_k5_mul1_nsx` / `contig_xd`, KDA/MLA attention, `ABSORB_MMA`, norms/rotary/epilogues) and attack the largest real bottlenecks.
+
+## High-Leverage `mul1` Frontiers to Profile & Attack
+
+Inspect patches `0055`–`0058` and the live `mul1` CUDA/Zig hot paths first. High-value targets unique to `mul1` include (profile first; follow the real GPU timestamps):
+
+- **Native 5/6-bit `mul1` Dense/Attn/Shared/`lm_head` Decode (`exl3_linear`, `tf_exl3_group`, `K2=10` & `K2=12`):**
+  - Bit-unpacking / `mul1` codebook decode ALU vs memory-issue efficiency (`exl3_decode.cuh`), warp/CTA tile sizing, occupancy, register pressure, L2 prefetch (`L2PF`) tuning, and fused epilogues (`OUT_Q16_I32`, residual/norm/QKV/shared-to-ey fusions).
+  - `lm_head` (6-bit `mul1` EXL3) latency at `w=1..9` and multi-stream `C=2/C=4`.
+- **2.5bpw `mul1` Routed Experts Decode (`tf_exl3_grouped_2_k5*`, `CB=2, K2=5`):**
+  - 2-step bundled `K2=5` bit extraction, `rot_in` strided/PDL overlap, shared+routed concurrency, and small-M (`m8`/`m16`) bandwidth utilization on `sm_121`.
+- **Native 5/6-bit `mul1` Prefill (`exl3_pfdense_k10`, `exl3_pfdense_k12`, `pfdense.cuh`):**
+  - Tile/pipeline tuning (`BM`, `BN`, `WM`, `WN`, `KS`, `NST`, `cp.async` staging, decode-vs-MMA interleaving), SMEM bank-conflict elimination, occupancy (`MINB`), epilogue fusion, and `K2=10`/`K2=12` fragment decode instruction count.
+- **2.5bpw `mul1` Routed Experts Prefill (`gu_k5_mul1_nsx`, `contig_xd`, `rot_in`):**
+  - Grouping/routing overhead, `K2=5` dequant/MMA overlap, shared+routed scheduling, and solo prompt pass sizing for `mul1`.
+- **DFlash2 & Scheduling Calibration for `mul1`:**
+  - Re-profile `mul1`-specific `w1..w9` / `sh2..sh36` cost tables (since 5/6-bit EXL3 dense + 2.5bpw routed shifts the compute-to-bandwidth ratio vs `mcg` + `q8`), draft/verify overlap, and `C=1..4` batching efficiency.
+
+## Hard Constraints & Verification Discipline
+
+1. **Dual-Path Safety (`mcg` + `mul1`):** Keep all `mcg` paths, kernels, cutoffs, and cost tables intact (dispatch `mul1`-specific changes cleanly behind the `mul1` runtime path from `0058`).
+2. **Quality & Lossless Correctness:** Verify NLL/perplexity (`docs/quality.py` or equivalent `mul1` baseline), QA sanity, and greedy determinism before shipping any patch. Never distort non-greedy sampling distributions.
+3. **Memory & Context Guard:** Preserve `MEMORY_RESERVE_GIB=4.5`, `PARALLEL=4`, `VISION=1`, and >= `512K` context / FP8 KV pool capacity (~1,685 pages). No OOMs or `memguard` triggers.
+4. **Clean Patch & Revert Hygiene:** Land verified improvements as clean numbered patches in `patches/engine/0059+` (or revert cleanly if a change does not show a repeatable, statistically solid win). Keep the production `glm53-spark` container running healthy on `:8888` at the end of every round.
+
+Profile first, write your concrete plan and measurements to the round report, execute end-to-end unattended, and record exact before/after decode (`C=1, C=2, C=4, long-ctx`) and prefill (`4K..64K+`) tables plus what worked and what was reverted in the handoff.

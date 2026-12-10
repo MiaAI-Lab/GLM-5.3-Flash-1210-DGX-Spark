@@ -1,0 +1,46 @@
+## Context Reset: Active Target is EXL3 `mul1` 2.5bpw on 2× DGX Spark (`TP=2`, `spark5` + `spark6`, NFS)
+
+IMPORTANT: `handoff_v22.md` is the final handoff from the **`TP=1` single-Spark** `mul1` campaign (`patches/engine/0055`–`0073`). Its "close to hardware roof" verdict applies ONLY to `TP=1`, NOT to **`TP=2`**.
+If the input handoff is `handoff_v22.md` (or any `TP=1` handoff), start by establishing a fresh **`TP=2` baseline** against the live `glm53-spark` TP=2 cluster (`./start-tp2.sh`, `spark5` rank 0 head + `spark6` rank 1 worker over ConnectX-7 RoCE v2 + NFSv4.2, `tensorfold-glm53-spark:d71fa6e83cf7`, `GLM-5.3-Flash-EXL3-2.5bpw`). If the input handoff is already a `TP=2` handoff (`v23+`), continue chaining from it.
+
+**HARD CLUSTER BOUNDARY:** This campaign runs EXCLUSIVELY on **`spark5` (head / rank 0)** and **`spark6` (worker / rank 1)** via `./start-tp2.sh` / `./stop-tp2.sh`. **NEVER touch `spark1`, `spark2`, `spark3`, or `spark4`.**
+
+## Primary Objective
+
+Maximize **both DECODE tok/s and PREFILL tok/s** specifically for **`TP=2`** on `2× NVIDIA DGX Spark` (`GB10`, `sm_121`, dual-HCA ConnectX-7 RoCE v2 `rocep1s0f1,roceP2p1s0f1`, `256 GB` aggregate unified LPDDR5X) serving `GLM-5.3-Flash-EXL3-2.5bpw` (`mul1` 2.5bpw routed + native 5/6-bit EXL3 dense/attn/head):
+
+1. **Decode (Priority #1):**
+   - Non-greedy **prose** at `temperature=0.7` and `temperature=1.0` across **C=1**, **C=2**, **C=4**, **C=4 Mixed (3 short + 1 long)**, and **long-context (13K–25K+)**, across 3–5 trials to control sampling variance.
+   - Non-greedy **code** decode (`T=0.7`).
+   - Always report acceptance-invariant per-round latencies (`r_ms`), step latencies (`w1..w9`, `sh2..sh36`, `draft S1..S4`), `E[committed]`, and per-stage GPU + RoCE/NCCL comm breakdown (`TF_GLM_PROF=1`) alongside end-to-end tok/s.
+2. **Prefill (Priority #2 — Co-Equal Target):**
+   - Prompt throughput (`tok/s` and `TTFT`) across **5K, 10K, 21K, 42K, 85K+** contexts (`cached=0`).
+   - Profile per-stage TP=2 prefill time (RoCE/NCCL all-gather/reduce-scatter exchanges, `pfdense_k10`/`k12` FP8-TC, `mul1` routed experts `gu`/`down`, KDA/MLA attention, `ABSORB_MMA`, chunk/row-piece pipelining) and attack the largest real TP=2 bottlenecks.
+
+## High-Leverage `TP=2`-Specific Frontiers to Profile & Attack
+
+Profile the live TP=2 cluster first (`TF_GLM_PROF=1` on both ranks, or targeted GPU/comm timestamps) and follow the real numbers. High-value targets unique to `TP=2` on this codebase include:
+
+1. **TP=2 `mul1` DFlash2 Cost Tables, Allocation & Speculative Decoding (`cuda_copy_policy.zig`, `0058`/`0063`/`0071`/`0073`):**
+   - At `TP=2`, `mul1` currently falls back to stale `4bpw mcg` TP=2 cost tables (`shared_costs = 76.0 + 4.1*(R-1)`) instead of calibrated `2.5bpw mul1` TP=2 tables (each rank holds only ~55.9 GiB vs ~100 GiB at TP=1). Profile `w1..w9` and `sh2..sh36` on TP=2 and add dedicated `world == 2` `mul1` cost tables.
+   - Evaluate enabling/adapting `TP=1`-gated speculative features for `TP=2`: `global_lambda` concurrency-aware allocation (`0058`: currently gated to `tp1`), `RERANK_M=128` chunk-top rerank pool (`0063`: currently gated to `dr.world == 1`), and DFlash2 draft/verify overlap at `C=1..4`.
+2. **Decode RoCE v2 Collectives, Comm/Compute Overlap & Straggler Elimination (~90 collectives/step):**
+   - Profile per-layer RoCE all-gather time, dual-HCA striping (`rocep1s0f1,roceP2p1s0f1`), `TF_ROCE_MAX_KB`, proxy poll/stagger latency, and rank-0 vs rank-1 arrival skew (`ev_join` / `red_f` / MoE routed expert load imbalance across the two ranks).
+   - Overlap RoCE collectives with independent local compute (e.g., `shared` expert / router / norm / residual / KDA / MLA / L2 prefetch) and investigate load-time hot-expert balancing across rank 0 and rank 1 (`0 B` extra VRAM, `0` accuracy change).
+   - Re-tune `TF_GLM_L2PF` (`L2PF_SITES` `nfo` vs `fo`/`f`, pacing rate, CTA count) specifically for TP=2's half-size weights and comm-interleaved schedule.
+   - Measure `KV_SHARD=1` (`TF_GLM_KV_SHARD`) and `CE_EXCHANGE` (`TF_GLM_CE_EXCHANGE`) trade-offs on `mul1` TP=2.
+3. **Prefill TP=2 Collectives & Chunk/Row-Piece Pipelining:**
+   - Currently TP=2 runs `2048`-row prompt passes split into `3` row pieces for exchanges (vs `4096`-row solo passes at TP=1). Profile exchange vs compute time across `5K..85K` prompts.
+   - Attack prefill comm bottlenecks: overlap NCCL/RoCE exchanges with `mul1` FP8-TC `pfdense` and `gu`/`down` expert compute (ping-pong / double-buffered row pieces, `Split-Attn` / `Split-wo`), tune chunk size (`2048` vs `3072`/`4096`) and piece count, and evaluate `RoCE` vs `NCCL` threshold (`TF_ROCE_MAX_KB`) or reduced-bandwidth lossless exchange layouts.
+4. **Half-Sharded `TP=2` Kernel & Shape Optimization (`mul1` Native-EXL3 + Routed Experts + Attention + `lm_head`):**
+   - At `TP=2`, sharded dimensions are half of `TP=1` (144 vs 288 routed experts/rank, half the KDA/MLA heads, half the dense/shared/head slices). Profile occupancy, wave quantization, and split-K/CTA grid sizing in `exl3_linear`, `tf_exl3_grouped_2_k5*`, `exl3_pfdense_k10/k12`, `gu_k5`/`down_k5`, KDA/MLA, and `lm_head` at TP=2 shapes.
+   - Check `lm_head` + vocab-shard gather / distributed top-k overhead at `w=1..9` and `C=2..4`.
+
+## Hard Constraints & Verification Discipline
+
+1. **`TP=1` & `mcg` Compatibility:** Never regress `TP=1` (`./start.sh`) or `mcg` paths. Gate TP=2-specific cost tables, cutoffs, and kernel dispatches cleanly behind `world == 2` / `world > 1` (and `mul1` where applicable).
+2. **Quality & Lossless Correctness:** Verify `docs/quality.py` (NLL + QA parity), `long_nll`, and greedy determinism (`DET`) before shipping any patch. Never distort non-greedy sampling distributions.
+3. **Memory, Context & Cluster Guard:** Preserve `CONTEXT=1048576` (1M), `PARALLEL=4`, `VISION=1`, `MEMORY_RESERVE_GIB=6.5`, `0` RoCE/NCCL errors, and `0` OOMs / `memguard` triggers across both `spark5` and `spark6`.
+4. **Clean Patch & Revert Hygiene:** Land verified improvements as clean numbered patches in `patches/engine/0074+` (or revert cleanly if a bet does not show a repeatable, statistically solid win). Restart with `./start-tp2.sh restart` (remembering that `./start-tp2.sh` automatically syncs the rebuilt image to `spark6` and keeps NFS up) and leave the production TP=2 cluster running healthy on `:8888` (`NO TF_GLM_PROF`) with a clean `git status` (no stray probe patches) at the end of every round.
+
+Profile first, write your concrete plan and measurements to the round report, execute end-to-end unattended, and record exact before/after TP=2 decode (`C=1, C=2, C=4, Mixed, long-ctx`) and prefill (`5K..85K`) tables plus what worked and what was reverted in the handoff.

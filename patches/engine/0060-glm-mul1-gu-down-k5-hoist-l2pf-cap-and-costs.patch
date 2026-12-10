@@ -1,0 +1,263 @@
+diff --git a/zig/kernels/cuda/exl3_experts.cu b/zig/kernels/cuda/exl3_experts.cu
+index 031ec96..72beefd 100644
+--- a/zig/kernels/cuda/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_experts.cu
+@@ -1183,13 +1183,18 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_k5_mul1_n
+     };
+     int lword, loff;
+     lane_start<5>(lane, lword, loff);
++    const int w1_idx = (lword + 1 >= TW) ? 0 : (lword + 1);
+     auto dec_tile = [&](const uint32_t* tile, uint32_t (&ai)[4]) {
+-        uint32_t w[2];
+-        w[0] = tile[lword];
+-        w[1] = tile[lword + 1 >= TW ? 0 : lword + 1];
+-        uint32_t b0[2], b1[2];
+-        decode_lane<5, CB_MUL1>(w, lane, b0, b1);
+-        ai[0] = b0[0]; ai[1] = b1[0]; ai[2] = b0[1]; ai[3] = b1[1];
++        const uint32_t a0 = tile[lword], a1 = tile[w1_idx];
++        const uint32_t hi = __funnelshift_l(a1, a0, loff);
++        const uint32_t mid = a1 << loff;
++        uint32_t s[8];
++#pragma unroll
++        for (int j = 0; j < 8; ++j) s[j] = window16(hi, mid, 0u, stream_end<5>(j) - stream_end<5>(0));
++        ai[0] = decode2<CB_MUL1>(s[0], s[1]);
++        ai[1] = decode2<CB_MUL1>(s[4], s[5]);
++        ai[2] = decode2<CB_MUL1>(s[2], s[3]);
++        ai[3] = decode2<CB_MUL1>(s[6], s[7]);
+     };
+ #pragma unroll
+     for (int c = 0; c < ST_ - 1; ++c) {
+@@ -1258,29 +1263,59 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_k5_mul1_n
+                 qmm_frag::mma_f16(acc[1][2 * jb + 1], ai1, rx[jb][2], rx[jb][3]);
+             }
+         } else {
++            uint32_t rx[4][4], ai0[4], ai1[4];
+ #pragma unroll
+-            for (int kk = 0; kk < TKT_; ++kk) {
+-                uint32_t rx[4][4];
+-#pragma unroll
+-                for (int jb = 0; jb < 4; ++jb) {
+-                    if (jb < nblocks) {
+-                        const int row = jb * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
+-                        const int ch = kk * 2 + ((lane >> 3) & 1);
+-                        ldmatrix4(rx[jb], xs + (size_t)row * TXS_ + (ch ^ ((row >> 1) & 3)) * 8);
+-                    }
++            for (int jb = 0; jb < 4; ++jb) {
++                if (jb < nblocks) {
++                    const int row = jb * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
++                    const int ch = ((lane >> 3) & 1);
++                    ldmatrix4(rx[jb], xs + (size_t)row * TXS_ + (ch ^ ((row >> 1) & 3)) * 8);
+                 }
++            }
++            dec_tile(ws + (size_t)(warp * 2) * TW, ai0);
+ #pragma unroll
+-                for (int i = 0; i < TMT; ++i) {
+-                    uint32_t ai[4];
+-                    dec_tile(ws + ((size_t)kk * 16 + warp * TMT + i) * TW, ai);
++            for (int jb = 0; jb < 2; ++jb) if (jb < nblocks) {
++                qmm_frag::mma_f16(acc[0][2 * jb], ai0, rx[jb][0], rx[jb][1]);
++                qmm_frag::mma_f16(acc[0][2 * jb + 1], ai0, rx[jb][2], rx[jb][3]);
++            }
++            dec_tile(ws + (size_t)(warp * 2 + 1) * TW, ai1);
+ #pragma unroll
+-                    for (int jb = 0; jb < 4; ++jb) {
+-                        if (jb < nblocks) {
+-                            qmm_frag::mma_f16(acc[i][2 * jb], ai, rx[jb][0], rx[jb][1]);
+-                            qmm_frag::mma_f16(acc[i][2 * jb + 1], ai, rx[jb][2], rx[jb][3]);
+-                        }
+-                    }
+-                }
++            for (int jb = 2; jb < 4; ++jb) if (jb < nblocks) {
++                qmm_frag::mma_f16(acc[0][2 * jb], ai0, rx[jb][0], rx[jb][1]);
++                qmm_frag::mma_f16(acc[0][2 * jb + 1], ai0, rx[jb][2], rx[jb][3]);
++            }
++#pragma unroll
++            for (int jb = 0; jb < 2; ++jb) if (jb < nblocks) {
++                qmm_frag::mma_f16(acc[1][2 * jb], ai1, rx[jb][0], rx[jb][1]);
++                qmm_frag::mma_f16(acc[1][2 * jb + 1], ai1, rx[jb][2], rx[jb][3]);
++            }
++            dec_tile(ws + (size_t)(16 + warp * 2) * TW, ai0);
++#pragma unroll
++            for (int jb = 2; jb < 4; ++jb) if (jb < nblocks) {
++                qmm_frag::mma_f16(acc[1][2 * jb], ai1, rx[jb][0], rx[jb][1]);
++                qmm_frag::mma_f16(acc[1][2 * jb + 1], ai1, rx[jb][2], rx[jb][3]);
++            }
++#pragma unroll
++            for (int jb = 0; jb < 4; ++jb) if (jb < nblocks) {
++                const int row = jb * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
++                const int ch = 2 + ((lane >> 3) & 1);
++                ldmatrix4(rx[jb], xs + (size_t)row * TXS_ + (ch ^ ((row >> 1) & 3)) * 8);
++            }
++#pragma unroll
++            for (int jb = 0; jb < 2; ++jb) if (jb < nblocks) {
++                qmm_frag::mma_f16(acc[0][2 * jb], ai0, rx[jb][0], rx[jb][1]);
++                qmm_frag::mma_f16(acc[0][2 * jb + 1], ai0, rx[jb][2], rx[jb][3]);
++            }
++            dec_tile(ws + (size_t)(16 + warp * 2 + 1) * TW, ai1);
++#pragma unroll
++            for (int jb = 2; jb < 4; ++jb) if (jb < nblocks) {
++                qmm_frag::mma_f16(acc[0][2 * jb], ai0, rx[jb][0], rx[jb][1]);
++                qmm_frag::mma_f16(acc[0][2 * jb + 1], ai0, rx[jb][2], rx[jb][3]);
++            }
++#pragma unroll
++            for (int jb = 0; jb < 4; ++jb) if (jb < nblocks) {
++                qmm_frag::mma_f16(acc[1][2 * jb], ai1, rx[jb][0], rx[jb][1]);
++                qmm_frag::mma_f16(acc[1][2 * jb + 1], ai1, rx[jb][2], rx[jb][3]);
+             }
+         }
+     }
+diff --git a/zig/kernels/cuda/exl3_prompt.cuh b/zig/kernels/cuda/exl3_prompt.cuh
+index f5be6d2..544ab30 100644
+--- a/zig/kernels/cuda/exl3_prompt.cuh
++++ b/zig/kernels/cuda/exl3_prompt.cuh
+@@ -394,16 +394,30 @@ __device__ __forceinline__ void tmain_m1_k64(const half* __restrict__ X0, const
+     };
+     int lword, loff;
+     lane_start<K2>(lane, lword, loff);
++    const int w1_k5 = (lword + 1 >= TW) ? 0 : (lword + 1);
+     auto dec_w = [&](const uint32_t* tile, uint32_t (&ai)[4]) {
+-        uint32_t w[lane_words<K2>()];
++        if constexpr (K2 == 5 && CB == CB_MUL1) {
++            const uint32_t a0 = tile[lword], a1 = tile[w1_k5];
++            const uint32_t hi = __funnelshift_l(a1, a0, loff);
++            const uint32_t mid = a1 << loff;
++            uint32_t s[8];
++#pragma unroll
++            for (int j = 0; j < 8; ++j) s[j] = window16(hi, mid, 0u, stream_end<5>(j) - stream_end<5>(0));
++            ai[0] = decode2<CB_MUL1>(s[0], s[1]);
++            ai[1] = decode2<CB_MUL1>(s[4], s[5]);
++            ai[2] = decode2<CB_MUL1>(s[2], s[3]);
++            ai[3] = decode2<CB_MUL1>(s[6], s[7]);
++        } else {
++            uint32_t w[lane_words<K2>()];
+ #pragma unroll
+-        for (int ii = 0; ii < lane_words<K2>(); ++ii) {
+-            const int idx = lword + ii;
+-            w[ii] = tile[idx >= TW ? idx - TW : idx];
++            for (int ii = 0; ii < lane_words<K2>(); ++ii) {
++                const int idx = lword + ii;
++                w[ii] = tile[idx >= TW ? idx - TW : idx];
++            }
++            uint32_t b0[2], b1[2];
++            decode_lane<K2, CB>(w, lane, b0, b1);
++            ai[0] = b0[0]; ai[1] = b1[0]; ai[2] = b0[1]; ai[3] = b1[1];
+         }
+-        uint32_t b0[2], b1[2];
+-        decode_lane<K2, CB>(w, lane, b0, b1);
+-        ai[0] = b0[0]; ai[1] = b1[0]; ai[2] = b0[1]; ai[3] = b1[1];
+     };
+ #pragma unroll
+     for (int c = 0; c < ST - 1; ++c) {
+@@ -458,6 +472,48 @@ __device__ __forceinline__ void tmain_m1_k64(const half* __restrict__ X0, const
+                     }
+                 }
+             }
++        } else if constexpr (K2 == 5 && CB == CB_MUL1) {
++            uint32_t ai_cur[4], ai_nxt[4];
++            uint32_t rx[4][4];
++#pragma unroll
++            for (int jb = 0; jb < 4; ++jb) {
++                if (jb < nblocks) {
++                    const int row = jb * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
++                    const int ch = ((lane >> 3) & 1);
++                    ldmatrix4(rx[jb], base + (size_t)row * 64 + (ch ^ (row & 7)) * 8);
++                }
++            }
++            dec_w(ws + (size_t)warp * TW, ai_cur);
++#pragma unroll
++            for (int kk = 0; kk < TKT_; ++kk) {
++                if (kk + 1 < TKT_) {
++#pragma unroll
++                    for (int jb = 0; jb < 2; ++jb) if (jb < nblocks) {
++                        qmm_frag::mma_f16(acc[2 * jb], ai_cur, rx[jb][0], rx[jb][1]);
++                        qmm_frag::mma_f16(acc[2 * jb + 1], ai_cur, rx[jb][2], rx[jb][3]);
++                    }
++                    dec_w(ws + ((size_t)(kk + 1) * 8 + warp) * TW, ai_nxt);
++#pragma unroll
++                    for (int jb = 2; jb < 4; ++jb) if (jb < nblocks) {
++                        qmm_frag::mma_f16(acc[2 * jb], ai_cur, rx[jb][0], rx[jb][1]);
++                        qmm_frag::mma_f16(acc[2 * jb + 1], ai_cur, rx[jb][2], rx[jb][3]);
++                    }
++#pragma unroll
++                    for (int jb = 0; jb < 4; ++jb) if (jb < nblocks) {
++                        const int row = jb * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
++                        const int ch = (kk + 1) * 2 + ((lane >> 3) & 1);
++                        ldmatrix4(rx[jb], base + (size_t)row * 64 + (ch ^ (row & 7)) * 8);
++                    }
++#pragma unroll
++                    for (int q = 0; q < 4; ++q) ai_cur[q] = ai_nxt[q];
++                } else {
++#pragma unroll
++                    for (int jb = 0; jb < 4; ++jb) if (jb < nblocks) {
++                        qmm_frag::mma_f16(acc[2 * jb], ai_cur, rx[jb][0], rx[jb][1]);
++                        qmm_frag::mma_f16(acc[2 * jb + 1], ai_cur, rx[jb][2], rx[jb][3]);
++                    }
++                }
++            }
+         } else {
+ #pragma unroll
+             for (int kk = 0; kk < TKT_; ++kk) {
+diff --git a/zig/src/families/glm/cuda_copy_policy.zig b/zig/src/families/glm/cuda_copy_policy.zig
+index 8037a0a..8f91025 100644
+--- a/zig/src/families/glm/cuda_copy_policy.zig
++++ b/zig/src/families/glm/cuda_copy_policy.zig
+@@ -13,13 +13,13 @@ pub const shared_costs_tp1 = piecewiseCostTable(engine.shared_rows, 55.5, 8, 5.4
+ pub const shared_costs_tp1_s2 = costTable(engine.shared_rows, 55.5, 5.65);
+ pub const shared_costs_tp1_s3 = costTable(engine.shared_rows, 55.5, 5.15);
+ pub const shared_costs_tp1_s4 = costTable(engine.shared_rows, 55.5, 4.70);
+-/// On one GB10 (TP=1, EXL3 2.5bpw mul1 + native 5/6-bit EXL3 dense): lower fixed base (~44 ms, 5/6-bit dense/head)
+-/// with higher per-row routed slope (2.5bpw mul1 + non-shared suh): C=1 7.00, S=2 6.05, S=3 5.50, S>=4 5.00 ms/row.
+-pub const window_costs_tp1_mul1 = costTable(@import("cuda_forward.zig").window_rows, 44.0, 7.00);
+-pub const shared_costs_tp1_mul1 = piecewiseCostTable(engine.shared_rows, 44.0, 8, 5.80, 5.00);
+-pub const shared_costs_tp1_mul1_s2 = costTable(engine.shared_rows, 44.0, 6.05);
+-pub const shared_costs_tp1_mul1_s3 = costTable(engine.shared_rows, 44.0, 5.50);
+-pub const shared_costs_tp1_mul1_s4 = costTable(engine.shared_rows, 44.0, 5.00);
++/// On one GB10 (TP=1, EXL3 2.5bpw mul1 + native 5/6-bit EXL3 dense, patches 0059-0060):
++/// fixed base ~40.5 ms (vectorized 5/6-bit exl3_linear + wc10), routed slope: C=1 7.00, S=2 5.90, S=3 5.50, S>=4 5.10 ms/row.
++pub const window_costs_tp1_mul1 = costTable(@import("cuda_forward.zig").window_rows, 40.5, 7.00);
++pub const shared_costs_tp1_mul1 = piecewiseCostTable(engine.shared_rows, 40.5, 8, 5.75, 5.10);
++pub const shared_costs_tp1_mul1_s2 = costTable(engine.shared_rows, 40.5, 5.90);
++pub const shared_costs_tp1_mul1_s3 = costTable(engine.shared_rows, 40.5, 5.50);
++pub const shared_costs_tp1_mul1_s4 = costTable(engine.shared_rows, 40.5, 5.10);
+ 
+ fn costTable(comptime n: usize, comptime one: f64, comptime row: f64) [n]lanes.config.Cost {
+     var c: [n]lanes.config.Cost = undefined;
+diff --git a/zig/src/families/glm/cuda_forward.zig b/zig/src/families/glm/cuda_forward.zig
+index 2c385e5..978aa7b 100644
+--- a/zig/src/families/glm/cuda_forward.zig
++++ b/zig/src/families/glm/cuda_forward.zig
+@@ -152,16 +152,17 @@ pub const ImageRows = struct { v: *images_mod.Images, slot: u32 };
+ /// One stream's rows of a shared window: rows row0..row0 + rows, on sequence `st` from its position.
+ pub const Seg = struct { st: *State, row0: usize, rows: usize };
+ 
+-var l2pf_rmax_cached: std.atomic.Value(u32) = .init(0);
+-fn l2pfRmax() usize {
++var l2pf_rmax_cached: std.atomic.Value(u32) = .init(0); // 0=unset, 1=use path default, >1=env value + 1
++fn l2pfRmax(is_mul1: bool) usize {
+     const v = l2pf_rmax_cached.load(.monotonic);
+-    if (v != 0) return v;
+-    const r: u32 = if (std.c.getenv("TF_GLM_L2PF_RMAX")) |s|
+-        std.fmt.parseInt(u32, std.mem.span(s), 10) catch 16
++    if (v != 0) return if (v == 1) (if (is_mul1) 5 else 16) else @as(usize, v - 1);
++    const parsed: u32 = if (std.c.getenv("TF_GLM_L2PF_RMAX")) |s|
++        std.fmt.parseInt(u32, std.mem.span(s), 10) catch 0
+     else
+-        16;
+-    l2pf_rmax_cached.store(if (r == 0) 16 else r, .monotonic);
+-    return if (r == 0) 16 else r;
++        0;
++    const stored: u32 = if (parsed == 0) 1 else parsed + 1;
++    l2pf_rmax_cached.store(stored, .monotonic);
++    return if (stored == 1) (if (is_mul1) 5 else 16) else @as(usize, stored - 1);
+ }
+ 
+ pub const Forward = struct {
+@@ -545,7 +546,7 @@ pub fn exl3AtomicSyOn() bool {
+                 if (r.segs.len > 0) try shared.mixer(f, r, l, li, di, R, slot(r, R)) else try f.mixerOut(r, l, li, di, R, @min(latent.chunksFor(r.st.pos + R), r.b.nch), slot(r, R), !bf16_g);
+             }
+             if (f.prof) |p| p.mark(f.stream, if (layers[j].mixer == .kda) .kda else .mla);
+-            if (pf) |p| if (f.ranks[0].w.share.world > 1 or R <= l2pfRmax()) try p.fork(f.stream, j, .f);
++            if (pf) |p| if (f.ranks[0].w.share.world > 1 or R <= l2pfRmax(f.ranks[0].w.quantPath() == .mul1)) try p.fork(f.stream, j, .f);
+             try f.resolve(R);
+             if (f.prof) |p| p.mark(f.stream, .gather_a);
+             prof_mod.context(f.prof, j, null, .ffn);

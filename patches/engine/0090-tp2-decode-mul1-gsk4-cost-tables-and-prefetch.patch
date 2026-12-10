@@ -1,0 +1,141 @@
+diff --git a/zig/src/cuda/exl3_experts.zig b/zig/src/cuda/exl3_experts.zig
+index 6d74995..b987e83 100644
+--- a/zig/src/cuda/exl3_experts.zig
++++ b/zig/src/cuda/exl3_experts.zig
+@@ -279,13 +279,14 @@ pub const Experts = struct {
+         const is_mul1 = l.codebook == .mul1;
+         // Dedicated quant-path split-K cutoffs:
+         // - mcg (2.33bpw, K2=4/6): keep original rows>=9 cutoff (C=1 rows<=8 bit-identical).
+-        // - mul1 (2.5bpw, K2=5): TP=1 (w=1536, 12 N-blocks) hits peak BW at sk=1 from rows>=2;
+-        //   TP>=2 (w<=768, 6 N-blocks) uses uniform sk=2 from rows>=2 (-0.94/-0.44 ms routed GPU, row-count-invariant for all verify widths).
++        // - mul1 (2.5bpw, K2=5): TP=1 (w=2048) hits peak BW at sk=1 from rows>=2;
++        //   TP>=2 (w<=1024, 8 N-blocks on GLM-5.3-Flash) keeps uniform plan_g_sk (4) across all rows>=1
++        //   (-1.04 ms verify 2, -0.65 ms verify 3, -1.42 ms/r C=4, 100% row-count-invariant across all verify widths).
+         const g_sk_cut: usize = if (is_mul1) 2 else 9;
+         const g_sk: u32 = if (e.gateup_sk_env != 0 and e.gateup_sk_env <= plan_g_sk and d % (16 * e.gateup_sk_env * 4) == 0)
+             e.gateup_sk_env
+-        else if (rows >= g_sk_cut and is_mul1 and w <= 768 and 2 <= plan_g_sk and d % (16 * 2 * 4) == 0)
+-            2
++        else if (is_mul1 and w <= 1024 and d % (16 * plan_g_sk * 4) == 0)
++            plan_g_sk
+         else if (rows >= g_sk_cut and d % (16 * 4) == 0)
+             1
+         else
+@@ -319,7 +320,7 @@ pub const Experts = struct {
+         }.f;
+         const ws = prompt.widths(l);
+         const m8 = rows <= 8;
+-        const gu_m8 = if (is_mul1) (rows <= 2 or (w <= 768 and rows >= 6 and rows <= 8)) else rows <= 4;
++        const gu_m8 = if (is_mul1) (if (w <= 1024) rows <= 6 else rows <= 2) else rows <= 4;
+         const gu_fixed = fixedFn(e, l.codebook, ws.gu, gu_m8);
+         const dn_fixed = fixedFn(e, l.codebook, ws.d, m8);
+         if (x_dtype != .bf16 or gu_fixed == null) return error.UnsupportedStrided;
+@@ -493,13 +494,14 @@ pub const Experts = struct {
+         const is_mul1 = l.codebook == .mul1;
+         // Dedicated quant-path split-K cutoffs:
+         // - mcg (2.33bpw, K2=4/6): keep original rows>=9 cutoff (C=1 rows<=8 bit-identical).
+-        // - mul1 (2.5bpw, K2=5): TP=1 (w=1536, 12 N-blocks) hits peak BW at sk=1 from rows>=2;
+-        //   TP>=2 (w<=768, 6 N-blocks) uses uniform sk=2 from rows>=2 (-0.94/-0.44 ms routed GPU, row-count-invariant for all verify widths).
++        // - mul1 (2.5bpw, K2=5): TP=1 (w=2048) hits peak BW at sk=1 from rows>=2;
++        //   TP>=2 (w<=1024, 8 N-blocks on GLM-5.3-Flash) keeps uniform plan_g_sk (4) across all rows>=1
++        //   (-1.04 ms verify 2, -0.65 ms verify 3, -1.42 ms/r C=4, 100% row-count-invariant across all verify widths).
+         const g_sk_cut: usize = if (is_mul1) 2 else 9;
+         const g_sk: u32 = if (e.gateup_sk_env != 0 and e.gateup_sk_env <= plan_g_sk and d % (16 * e.gateup_sk_env * 4) == 0)
+             e.gateup_sk_env
+-        else if (rows >= g_sk_cut and is_mul1 and w <= 768 and 2 <= plan_g_sk and d % (16 * 2 * 4) == 0)
+-            2
++        else if (is_mul1 and w <= 1024 and d % (16 * plan_g_sk * 4) == 0)
++            plan_g_sk
+         else if (rows >= g_sk_cut and d % (16 * 4) == 0)
+             1
+         else
+@@ -533,7 +535,7 @@ pub const Experts = struct {
+         }.f;
+         const ws = prompt.widths(l);
+         const m8 = rows <= 8;
+-        const gu_m8 = if (is_mul1) (rows <= 2 or (w <= 768 and rows >= 6 and rows <= 8)) else rows <= 4;
++        const gu_m8 = if (is_mul1) (if (w <= 1024) rows <= 6 else rows <= 2) else rows <= 4;
+         const gu_fixed = fixedFn(e, l.codebook, ws.gu, gu_m8);
+         const dn_fixed = fixedFn(e, l.codebook, ws.d, m8);
+         const shared_rot = l.shared_input and x_dtype == .bf16 and gu_fixed != null;
+diff --git a/zig/src/families/glm/cuda_copy_policy.zig b/zig/src/families/glm/cuda_copy_policy.zig
+index 87a86b6..de8b63b 100644
+--- a/zig/src/families/glm/cuda_copy_policy.zig
++++ b/zig/src/families/glm/cuda_copy_policy.zig
+@@ -21,14 +21,14 @@ pub const shared_costs_tp1_mul1 = piecewiseCostTable(engine.shared_rows, 58.7, 8
+ pub const shared_costs_tp1_mul1_s2 = costTable(engine.shared_rows, 47.7, 6.65);
+ pub const shared_costs_tp1_mul1_s3 = costTable(engine.shared_rows, 53.7, 6.22);
+ pub const shared_costs_tp1_mul1_s4 = costTable(engine.shared_rows, 58.7, 6.04);
+-/// On two GB10s (TP=2, EXL3 2.5bpw mul1 + sharded native 5/6-bit EXL3 dense/head, patches 0078-0080):
+-/// Measured TF_GLM_PROF=1 (verify 2 = 30.63 ms, verify 3 = 34.06 ms) + DFlash2 (3.80/4.11/4.82 ms):
+-/// C=1: 31.2 + 3.25*(w-1); shared: S=2 34.5 + 3.10*(R-1), S=3 37.5 + 3.05*(R-1), S>=4 41.5 + 2.95*(R-1).
+-pub const window_costs_tp2_mul1 = costTable(@import("cuda_forward.zig").window_rows, 31.2, 3.25);
+-pub const shared_costs_tp2_mul1 = piecewiseCostTable(engine.shared_rows, 41.5, 8, 3.05, 2.95);
+-pub const shared_costs_tp2_mul1_s2 = costTable(engine.shared_rows, 34.5, 3.10);
+-pub const shared_costs_tp2_mul1_s3 = costTable(engine.shared_rows, 37.5, 3.05);
+-pub const shared_costs_tp2_mul1_s4 = costTable(engine.shared_rows, 41.5, 2.95);
++/// On two GB10s (TP=2, EXL3 2.5bpw mul1 + sharded native 5/6-bit EXL3 dense/head, post-0088 + g_sk=4):
++/// Measured TF_GLM_PROF=1 (verify 2 = 29.41 ms, verify 3 = 33.37 ms, verify 4 = 36.86 ms) + DFlash2 (3.40/3.70/4.25 ms):
++/// C=1: 29.3 + 3.60*(w-1); shared: S=2 32.5 + 3.05*(R-1), S=3 35.0 + 2.95*(R-1), S>=4 39.0 + 2.85*(R-1).
++pub const window_costs_tp2_mul1 = costTable(@import("cuda_forward.zig").window_rows, 29.3, 3.60);
++pub const shared_costs_tp2_mul1 = piecewiseCostTable(engine.shared_rows, 39.0, 8, 2.95, 2.85);
++pub const shared_costs_tp2_mul1_s2 = costTable(engine.shared_rows, 32.5, 3.05);
++pub const shared_costs_tp2_mul1_s3 = costTable(engine.shared_rows, 35.0, 2.95);
++pub const shared_costs_tp2_mul1_s4 = costTable(engine.shared_rows, 39.0, 2.85);
+ 
+ fn costTable(comptime n: usize, comptime one: f64, comptime row: f64) [n]lanes.config.Cost {
+     var c: [n]lanes.config.Cost = undefined;
+diff --git a/zig/src/families/glm/cuda_lanes.zig b/zig/src/families/glm/cuda_lanes.zig
+index a8f8fea..caa7d42 100644
+--- a/zig/src/families/glm/cuda_lanes.zig
++++ b/zig/src/families/glm/cuda_lanes.zig
+@@ -138,7 +138,7 @@ fn allocLambdaOn() bool {
+         return .{
+             .fixed_draft_block = block,
+             .global_lambda = block and (tp1 or tp2_mul1) and allocLambdaOn(),
+-            .lambda_ms_seed = if (block and tp1 and mul1_native) .{ 1.0, 60.2, 84.0, 103.0, 121.5, 134.0, 146.0, 158.0 } else if (block and tp2_mul1) .{ 1.0, 36.5, 49.0, 59.5, 69.5, 79.5, 89.5, 99.5 } else null,
++            .lambda_ms_seed = if (block and tp1 and mul1_native) .{ 1.0, 60.2, 84.0, 103.0, 121.5, 134.0, 146.0, 158.0 } else if (block and tp2_mul1) .{ 1.0, 35.0, 47.5, 56.5, 65.5, 74.5, 83.5, 92.5 } else null,
+             .allocate_shared_drafts = drafting and !block, // cut chances would price a block's stream at none
+             .exact_width = if (drafting) max_rows else 1,
+             .first_copy_rows = 4, // a first copy starts narrow; it grows as its tokens land
+diff --git a/zig/src/families/glm/dflash_select.zig b/zig/src/families/glm/dflash_select.zig
+index aaa58b7..1df2b14 100644
+--- a/zig/src/families/glm/dflash_select.zig
++++ b/zig/src/families/glm/dflash_select.zig
+@@ -237,7 +237,10 @@ pub fn select(dr: *const df.Drafter, i: usize, M: usize, S: usize, q: df.Req) vo
+                 for (0..@min(@as(usize, 2), lim)) |pj| {
+                     const p_id = blk128[pj];
+                     if (p_id >= 0 and p_id < df.VOCAB) {
+-                        @prefetch(dr.succ.ptr + @as(usize, @intCast(p_id)) * RANK, .{ .rw = .read, .locality = 1 });
++                        const p_base = dr.succ.ptr + @as(usize, @intCast(p_id)) * RANK;
++                        inline for (0..8) |cl| {
++                            @prefetch(p_base + cl * 32, .{ .rw = .read, .locality = 1 });
++                        }
+                     }
+                 }
+                 for (0..lim) |j| {
+@@ -247,7 +250,10 @@ pub fn select(dr: *const df.Drafter, i: usize, M: usize, S: usize, q: df.Req) vo
+                     if (j + 2 < lim) {
+                         const nxt_id = blk128[j + 2];
+                         if (nxt_id >= 0 and nxt_id < df.VOCAB) {
+-                            @prefetch(dr.succ.ptr + @as(usize, @intCast(nxt_id)) * RANK, .{ .rw = .read, .locality = 1 });
++                            const n_base = dr.succ.ptr + @as(usize, @intCast(nxt_id)) * RANK;
++                            inline for (0..8) |cl| {
++                                @prefetch(n_base + cl * 32, .{ .rw = .read, .locality = 1 });
++                            }
+                         }
+                     }
+                     const v_j: f32 = @bitCast(blk128[df.RERANK_M + j]);
+@@ -256,10 +262,8 @@ pub fn select(dr: *const df.Drafter, i: usize, M: usize, S: usize, q: df.Req) vo
+                     var k: usize = 0;
+                     while (k < RANK) : (k += 8) {
+                         const a: @Vector(8, f32) = pg[k..][0..8].*;
+-                        const b: @Vector(8, f32) = .{
+-                            bf(Sc[k + 0]), bf(Sc[k + 1]), bf(Sc[k + 2]), bf(Sc[k + 3]),
+-                            bf(Sc[k + 4]), bf(Sc[k + 5]), bf(Sc[k + 6]), bf(Sc[k + 7]),
+-                        };
++                        const raw8: @Vector(8, u16) = Sc[k..][0..8].*;
++                        const b: @Vector(8, f32) = @bitCast(@as(@Vector(8, u32), raw8) << @as(@Vector(8, u5), @splat(16)));
+                         vsum += a * b;
+                     }
+                     const dot = @reduce(.Add, vsum);

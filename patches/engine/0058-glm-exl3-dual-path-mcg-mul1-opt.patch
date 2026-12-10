@@ -1,0 +1,877 @@
+diff --git a/zig/kernels/cuda/exl3_block/pfdense.cuh b/zig/kernels/cuda/exl3_block/pfdense.cuh
+index d97750a..f01f01a 100644
+--- a/zig/kernels/cuda/exl3_block/pfdense.cuh
++++ b/zig/kernels/cuda/exl3_block/pfdense.cuh
+@@ -181,6 +181,11 @@ __device__ __forceinline__ void store2(const Args& a, long long row, int col, fl
+         *reinterpret_cast<float2*>(static_cast<float*>(a.out) + at) = make_float2(v0, v1);
+     } else if (a.out_type == OUT_BF16) {
+         *reinterpret_cast<__nv_bfloat162*>(static_cast<__nv_bfloat16*>(a.out) + at) = __floats2bfloat162_rn(v0, v1);
++    } else if (a.out_type == OUT_Q16_I32) {
++        int2 q;
++        q.x = __float2int_rn(fminf(fmaxf(v0 * 65536.0f, -2.0e8f), 2.0e8f));
++        q.y = __float2int_rn(fminf(fmaxf(v1 * 65536.0f, -2.0e8f), 2.0e8f));
++        *reinterpret_cast<int2*>(static_cast<int*>(a.out) + at) = q;
+     } else {
+         *reinterpret_cast<half2*>(static_cast<half*>(a.out) + at) = __floats2half2_rn(v0, v1);
+     }
+@@ -262,9 +267,13 @@ __global__ void __launch_bounds__(C::THREADS, (Lay<K2, LANES, C>::MINB)) pfd_ker
+             if (f + 1 < S) load_w(f + 1, f % NST);
+             cp_commit();
+         }
+-        if (s + 1 < S) decode_stage<K2, LANES, C>(words_of(s % NST), bbuf((s + 1) & 1), warp, lane);
++        if constexpr (!(!LANES && L::TPW == KS)) {
++            if (s + 1 < S) decode_stage<K2, LANES, C>(words_of(s % NST), bbuf((s + 1) & 1), warp, lane);
++        }
+         const half* A = reinterpret_cast<const half*>(smem + (s % NST) * L::STAGE);
+         const uint4* D = bbuf(s & 1);
++        const uint32_t* Wnext = words_of(s % NST);
++        uint4* Dnext = bbuf((s + 1) & 1);
+ #pragma unroll
+         for (int kk = 0; kk < KS; ++kk) {
+             uint32_t af[MT][4];
+@@ -273,6 +282,13 @@ __global__ void __launch_bounds__(C::THREADS, (Lay<K2, LANES, C>::MINB)) pfd_ker
+                 const int r = (wm * MT + mt) * 16 + (lane & 15);
+                 ldmatrix4(af[mt], A + r * LDA + swz<CPR>(r, 2 * kk + (lane >> 4)) * 8);
+             }
++            uint4 dec_f;
++            if constexpr (!LANES && L::TPW == KS) {
++                if (s + 1 < S) {
++                    const int ti = warp * L::TPW + kk;
++                    dec_f = frag_strips<K2>(Wnext + ti * TW, lane);
++                }
++            }
+ #pragma unroll
+             for (int nt = 0; nt < NT; ++nt) {
+                 const uint4 bb = D[(kk * 8 + wn * NT + nt) * 32 + lane];
+@@ -283,6 +299,12 @@ __global__ void __launch_bounds__(C::THREADS, (Lay<K2, LANES, C>::MINB)) pfd_ker
+                     mma16816(acc[mt][2 * nt + 1], af[mt], b1);
+                 }
+             }
++            if constexpr (!LANES && L::TPW == KS) {
++                if (s + 1 < S) {
++                    const int ti = warp * L::TPW + kk;
++                    Dnext[ti * 32 + lane] = dec_f;
++                }
++            }
+         }
+     }
+     cp_wait<0>();
+diff --git a/zig/kernels/cuda/exl3_block/pfdense_args.h b/zig/kernels/cuda/exl3_block/pfdense_args.h
+index 7da47f2..e012f34 100644
+--- a/zig/kernels/cuda/exl3_block/pfdense_args.h
++++ b/zig/kernels/cuda/exl3_block/pfdense_args.h
+@@ -10,7 +10,7 @@
+ 
+ namespace dsv41_pfd {
+ 
+-enum OutType : int { OUT_F16 = 0, OUT_BF16 = 1, OUT_F32 = 2 };
++enum OutType : int { OUT_F16 = 0, OUT_BF16 = 1, OUT_F32 = 2, OUT_Q16_I32 = 3 };
+ 
+ struct Args {
+     const void* xh;            // [M, K] fp16, the rotated input (upstream rot_in), contiguous
+diff --git a/zig/kernels/cuda/exl3_grouped.cuh b/zig/kernels/cuda/exl3_grouped.cuh
+index 8c93ba7..105f0b9 100644
+--- a/zig/kernels/cuda/exl3_grouped.cuh
++++ b/zig/kernels/cuda/exl3_grouped.cuh
+@@ -93,6 +93,75 @@ __device__ __forceinline__ void warp_tiles(const uint32_t* T, int ntiles, int kt
+                                        (!MR8 && ok1) ? *reinterpret_cast<const uint32_t*>(x1 + k) : 0u,
+                                        ok0 ? *reinterpret_cast<const uint32_t*>(x0 + k + 8) : 0u,
+                                        (!MR8 && ok1) ? *reinterpret_cast<const uint32_t*>(x1 + k + 8) : 0u};
++#pragma unroll
++                for (int j = 0; j < NT; ++j) {
++                    uint32_t w[LW];
++                    load_lane_words<K2>(wsh + j * TW, lane, w);
++                    uint32_t b0[2], b1[2];
++                    decode_lane<K2, CB>(w, lane, b0, b1);
++                    mma16816(acc[j][0], a, b0);
++                    mma16816(acc[j][1], a, b1);
++                }
++                __syncwarp();
++            }
++        } else if constexpr (K2 == 5) {
++            // mul1 2.5bpw (K2 == 5): 40 uint4 per k-step -> bundle pairs of k-steps (80 uint4 = 32 + 32 + 16 lanes)
++            // to double tail warp efficiency (50% vs 25%), halve __syncwarp() count, and double prefetch distance.
++            const int pairs = nkt & ~1;
++            uint4 a0 = make_uint4(0u, 0u, 0u, 0u), a1 = make_uint4(0u, 0u, 0u, 0u), tail = make_uint4(0u, 0u, 0u, 0u);
++            auto load_pair = [&](int i) {
++                const uint4* p0 = reinterpret_cast<const uint4*>(tb + (size_t)i * kstride);
++                const uint4* p1 = reinterpret_cast<const uint4*>(tb + (size_t)(i + 1) * kstride);
++                a0 = ld_u4(p0 + lane);
++                a1 = ld_u4(p1 + lane);
++                if (lane < 16) {
++                    const uint4* pt = (lane < 8) ? (p0 + 32 + lane) : (p1 + 32 + (lane - 8));
++                    tail = ld_u4(pt);
++                }
++            };
++            if (pairs > 0) load_pair(0);
++            for (int i = 0; i < pairs; i += 2) {
++                uint4* d0 = reinterpret_cast<uint4*>(wsh);
++                uint4* d1 = d0 + 40;
++                d0[lane] = a0;
++                d1[lane] = a1;
++                if (lane < 16) {
++                    if (lane < 8) d0[32 + lane] = tail;
++                    else d1[32 + (lane - 8)] = tail;
++                }
++                if (i + 2 < pairs) load_pair(i + 2);
++                __syncwarp();
++#pragma unroll 1
++                for (int s = 0; s < 2; ++s) {
++                    const uint32_t* ws = wsh + s * 160;
++                    const int k = (kt0 + i + s) * 16;
++                    const uint32_t a[4] = {ok0 ? *reinterpret_cast<const uint32_t*>(x0 + k) : 0u,
++                                           (!MR8 && ok1) ? *reinterpret_cast<const uint32_t*>(x1 + k) : 0u,
++                                           ok0 ? *reinterpret_cast<const uint32_t*>(x0 + k + 8) : 0u,
++                                           (!MR8 && ok1) ? *reinterpret_cast<const uint32_t*>(x1 + k + 8) : 0u};
++#pragma unroll
++                    for (int j = 0; j < NT; ++j) {
++                        uint32_t w[LW];
++                        load_lane_words<K2>(ws + j * TW, lane, w);
++                        uint32_t b0[2], b1[2];
++                        decode_lane<K2, CB>(w, lane, b0, b1);
++                        mma16816(acc[j][0], a, b0);
++                        mma16816(acc[j][1], a, b1);
++                    }
++                }
++                __syncwarp();
++            }
++            if (pairs < nkt) {
++                const uint4* p0 = reinterpret_cast<const uint4*>(tb + (size_t)pairs * kstride);
++                uint4* dst = reinterpret_cast<uint4*>(wsh);
++                dst[lane] = ld_u4(p0 + lane);
++                if (lane < 8) dst[32 + lane] = ld_u4(p0 + 32 + lane);
++                __syncwarp();
++                const int k = (kt0 + pairs) * 16;
++                const uint32_t a[4] = {ok0 ? *reinterpret_cast<const uint32_t*>(x0 + k) : 0u,
++                                       (!MR8 && ok1) ? *reinterpret_cast<const uint32_t*>(x1 + k) : 0u,
++                                       ok0 ? *reinterpret_cast<const uint32_t*>(x0 + k + 8) : 0u,
++                                       (!MR8 && ok1) ? *reinterpret_cast<const uint32_t*>(x1 + k + 8) : 0u};
+ #pragma unroll
+                 for (int j = 0; j < NT; ++j) {
+                     uint32_t w[LW];
+@@ -105,8 +174,8 @@ __device__ __forceinline__ void warp_tiles(const uint32_t* T, int ntiles, int kt
+                 __syncwarp();
+             }
+         } else {
+-            // K2 == 5: 40 uint4 (32 + 8 lanes); K2 == 6: 48 uint4 (32 + 16 lanes).
+-            constexpr int EXTRA = (K2 == 5) ? 8 : 16;
++            // K2 == 6 (mcg 3-bit): 48 uint4 (32 + 16 lanes).
++            constexpr int EXTRA = 16;
+             uint4 nx0 = make_uint4(0u, 0u, 0u, 0u), nx1 = make_uint4(0u, 0u, 0u, 0u);
+             if (nkt > 0) {
+                 const uint4* p0 = reinterpret_cast<const uint4*>(tb);
+@@ -232,7 +301,7 @@ __device__ __forceinline__ void grouped_body(const ArgsT a, int u, int nblock, i
+     constexpr int RED_R = 8;
+     __shared__ __align__(16) float red[W][RED_R][NT * 16];
+     constexpr bool USE_VEC = (LOAD == AHEAD && NT == 8 && (FIXED_K2 == 4 || FIXED_K2 == 5 || FIXED_K2 == 6));
+-    constexpr int WSH_WORDS = USE_VEC ? (NT * tile_words<FIXED_K2>()) : 1;
++    constexpr int WSH_WORDS = USE_VEC ? ((FIXED_K2 == 5 ? 2 : 1) * NT * tile_words<FIXED_K2>()) : 1;
+     __shared__ __align__(16) uint32_t wsh[W][WSH_WORDS];
+     if constexpr (FIXED_K2 > 0) {
+         if constexpr (MR == 8) {
+diff --git a/zig/kernels/cuda/exl3_linear.cu b/zig/kernels/cuda/exl3_linear.cu
+index 956d409..c2aca74 100644
+--- a/zig/kernels/cuda/exl3_linear.cu
++++ b/zig/kernels/cuda/exl3_linear.cu
+@@ -23,6 +23,7 @@ struct LinearArgs {
+     int* counters;           // per (pass, block) arrival counts: zero at launch, reset by the block's last program
+     int y_dtype;
+     int n, sk, m, k;
++    int o_stride;            // output row stride in elements (0 -> n)
+ };
+ 
+ struct RotInArgs {
+@@ -149,6 +150,7 @@ __device__ __forceinline__ void linear_body(const LinearArgs& a, int bid) {
+     extern __shared__ __align__(16) float red[];              // WK * RH * 128 floats
+     __shared__ int last;
+     const int M = a.m, K = a.k, N = a.n, SK = a.sk, NB = N >> 7;
++    const size_t y_stride = a.o_stride > 0 ? (size_t)a.o_stride : (size_t)N;
+     const int RH = imin(M, 8);                                // rows of red a warp
+     const int nb = bid % NB, split = bid / NB;
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+@@ -239,7 +241,7 @@ __device__ __forceinline__ void linear_body(const LinearArgs& a, int bid) {
+                         v[0] += q.x; v[1] += q.y; v[2] += q.z; v[3] += q.w;
+                     }
+                     finish(v, lane, a.svh, a.bias, col0 + 4 * lane);
+-                    store4(a.y, a.y_dtype, (size_t)(m0 + rlo + r) * N + col0 + 4 * lane, v);
++                    store4(a.y, a.y_dtype, (size_t)(m0 + rlo + r) * y_stride + col0 + 4 * lane, v);
+                 }
+             } else {
+                 for (int idx = threadIdx.x; idx < rn * 32; idx += WK * 32) {
+@@ -270,7 +272,7 @@ __device__ __forceinline__ void linear_body(const LinearArgs& a, int bid) {
+                     }
+                     float v[4] = {s.x, s.y, s.z, s.w};
+                     finish(v, lane, a.svh, a.bias, col0 + 4 * lane);
+-                    store4(a.y, a.y_dtype, (size_t)(m0 + r) * N + col0 + 4 * lane, v);
++                    store4(a.y, a.y_dtype, (size_t)(m0 + r) * y_stride + col0 + 4 * lane, v);
+                 }
+                 if (threadIdx.x == 0) a.counters[pass * NB + nb] = 0;   // every program of the block has arrived
+             }
+@@ -288,6 +290,7 @@ __device__ __forceinline__ void linear_mpg_body(LinearArgs a) {
+     extern __shared__ __align__(16) float red[];              // WK * RH * 128 floats
+     __shared__ int last;
+     const int M = a.m, K = a.k, N = a.n, SK = a.sk, NB = N >> 7;
++    const size_t y_stride = a.o_stride > 0 ? (size_t)a.o_stride : (size_t)N;
+     const int RH = imin(M, 8);
+     const int G = (M + 16 * P - 1) / (16 * P), grp = (int)blockIdx.x % G, nb = (int)blockIdx.x / G, split = blockIdx.y;
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+@@ -386,7 +389,7 @@ __device__ __forceinline__ void linear_mpg_body(LinearArgs a) {
+                         v[0] += o.x; v[1] += o.y; v[2] += o.z; v[3] += o.w;
+                     }
+                     finish(v, lane, a.svh, a.bias, col0 + 4 * lane);
+-                    store4(a.y, a.y_dtype, (size_t)(m0 + rlo + r) * N + col0 + 4 * lane, v);
++                    store4(a.y, a.y_dtype, (size_t)(m0 + rlo + r) * y_stride + col0 + 4 * lane, v);
+                 }
+             } else {
+                 for (int idx = threadIdx.x; idx < rn * 32; idx += WK * 32) {
+@@ -417,7 +420,7 @@ __device__ __forceinline__ void linear_mpg_body(LinearArgs a) {
+                     }
+                     float v[4] = {s4.x, s4.y, s4.z, s4.w};
+                     finish(v, lane, a.svh, a.bias, col0 + 4 * lane);
+-                    store4(a.y, a.y_dtype, (size_t)(m0 + r) * N + col0 + 4 * lane, v);
++                    store4(a.y, a.y_dtype, (size_t)(m0 + r) * y_stride + col0 + 4 * lane, v);
+                 }
+                 if (threadIdx.x == 0) a.counters[pass * NB + nb] = 0;
+             }
+@@ -472,6 +475,22 @@ extern "C" __global__ void __launch_bounds__(256) tf_exl3_group_8_2_8(tf_exl3::G
+     const int b = blockIdx.x, i = group_member(g, b);
+     tf_exl3::linear_body<8, 2, 8>(g.l[i], b - (i ? g.ends[i - 1] : 0));
+ }
++extern "C" __global__ void __launch_bounds__(128) tf_exl3_group_10_2_4(tf_exl3::GroupArgs g) {
++    const int b = blockIdx.x, i = group_member(g, b);
++    tf_exl3::linear_body<10, 2, 4>(g.l[i], b - (i ? g.ends[i - 1] : 0));
++}
++extern "C" __global__ void __launch_bounds__(256) tf_exl3_group_10_2_8(tf_exl3::GroupArgs g) {
++    const int b = blockIdx.x, i = group_member(g, b);
++    tf_exl3::linear_body<10, 2, 8>(g.l[i], b - (i ? g.ends[i - 1] : 0));
++}
++extern "C" __global__ void __launch_bounds__(128) tf_exl3_group_12_2_4(tf_exl3::GroupArgs g) {
++    const int b = blockIdx.x, i = group_member(g, b);
++    tf_exl3::linear_body<12, 2, 4>(g.l[i], b - (i ? g.ends[i - 1] : 0));
++}
++extern "C" __global__ void __launch_bounds__(256) tf_exl3_group_12_2_8(tf_exl3::GroupArgs g) {
++    const int b = blockIdx.x, i = group_member(g, b);
++    tf_exl3::linear_body<12, 2, 8>(g.l[i], b - (i ? g.ends[i - 1] : 0));
++}
+ #undef TF_EXL3_CODEBOOK
+ #undef TF_EXL3_WIDTHS
+ }  // namespace tf_exl3
+diff --git a/zig/kernels/cuda/exl3_linear_wc.cuh b/zig/kernels/cuda/exl3_linear_wc.cuh
+index 83f09da..d45ab87 100644
+--- a/zig/kernels/cuda/exl3_linear_wc.cuh
++++ b/zig/kernels/cuda/exl3_linear_wc.cuh
+@@ -13,6 +13,7 @@ struct WcArgs {
+     int* counters;
+     int y_dtype;
+     int n, sk, m, k;
++    int o_stride;
+     int wk;
+ };
+ 
+@@ -51,6 +52,7 @@ __device__ __forceinline__ void linear_wc_body(const WcArgs& a) {
+     extern __shared__ __align__(128) unsigned char smb[];
+     __shared__ int last;
+     const int M = a.m, K = a.k, N = a.n, SK = a.sk, WK = a.wk;
++    const size_t y_stride = a.o_stride > 0 ? (size_t)a.o_stride : (size_t)N;
+     const int G = (M + RG - 1) / RG, grp = blockIdx.x % G, nb = blockIdx.x / G, split = blockIdx.y;
+     const int NB = N >> 7;
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+@@ -172,7 +174,7 @@ __device__ __forceinline__ void linear_wc_body(const WcArgs& a) {
+             const float4 u = *reinterpret_cast<const float4*>(red + rr * 128 + 4 * lane);
+             float v[4] = {u.x, u.y, u.z, u.w};
+             finish(v, lane, a.svh, a.bias, col0 + 4 * lane);
+-            store4(a.y, a.y_dtype, (size_t)(mg + rr) * N + col0 + 4 * lane, v);
++            store4(a.y, a.y_dtype, (size_t)(mg + rr) * y_stride + col0 + 4 * lane, v);
+         }
+         return;
+     }
+@@ -196,7 +198,7 @@ __device__ __forceinline__ void linear_wc_body(const WcArgs& a) {
+             }
+             float v[4] = {sum.x, sum.y, sum.z, sum.w};
+             finish(v, lane, a.svh, a.bias, col0 + 4 * lane);
+-            store4(a.y, a.y_dtype, (size_t)(mg + rr) * N + col0 + 4 * lane, v);
++            store4(a.y, a.y_dtype, (size_t)(mg + rr) * y_stride + col0 + 4 * lane, v);
+         }
+         if (threadIdx.x == 0) a.counters[grp * NB + nb] = 0;
+     }
+diff --git a/zig/src/cuda/exl3.zig b/zig/src/cuda/exl3.zig
+index 8047781..b18d06e 100644
+--- a/zig/src/cuda/exl3.zig
++++ b/zig/src/cuda/exl3.zig
+@@ -143,6 +143,14 @@ pub const Weight = struct {
+ /// A weight's launch: the family's fixed (sk, wk) when given, else plan()'s; either is the shape's alone.
+ pub fn planOf(w: Weight) struct { sk: u32, wk: u32 } {
+     if (w.sk != 0) return .{ .sk = w.sk, .wk = w.wk };
++    if (w.codebook == .mul1 and (w.halves == 10 or w.halves == 12)) {
++        // GB10 (48 SMs): 128-block target keeps NB=32 at sk=4 (2x less z traffic than sk=8);
++        // 4 warps on NB>=64 when K<4096 or NB>=512 (mla.q_b, lm_head), 8 warps on wide K>=4096 (kda.qkv).
++        var p = plan(w.k, w.n, 128, 8);
++        const nb = w.n / 128;
++        if (nb >= wide_blocks and (w.k < 4096 or nb >= 512)) p.wk = 4;
++        return .{ .sk = p.sk, .wk = p.wk };
++    }
+     const p = plan(w.k, w.n, 192, 8);
+     return .{ .sk = p.sk, .wk = p.wk };
+ }
+@@ -161,7 +169,7 @@ pub const Linear = struct {
+     fns: [variants.len]Function,
+     rot_in: Function,
+     mpg: [mpg_variants.len]Function = undefined,
+-    group: [2]Function = undefined, // tf_exl3_group_8_2_{4,8}: projection groups of 4-bit mul1 layers
++    group: [6]Function = undefined, // tf_exl3_group_{8,10,12}_2_{4,8}: projection groups of 4/5/6-bit mul1 layers
+     rot_group: Function = undefined,
+     wc: [wc_variants.len]Function = undefined,
+     /// 17-128 rows of 4- and 6-bit mul1 layers on linear_wc (false: the mid-M kernels; the same bits either way).
+@@ -188,7 +196,14 @@ pub const Linear = struct {
+             l.wc[i] = try l.mod.function(std.fmt.comptimePrint("tf_exl3_wc_{d}_{d}_{d}_{d}", .{ v.halves, v.mt, v.ks, @intFromBool(v.fold) }));
+             try l.wc[i].allowDynamicShared(wcShared(v));
+         }
+-        l.group = .{ try l.mod.function("tf_exl3_group_8_2_4"), try l.mod.function("tf_exl3_group_8_2_8") };
++        l.group = .{
++            try l.mod.function("tf_exl3_group_8_2_4"),
++            try l.mod.function("tf_exl3_group_8_2_8"),
++            try l.mod.function("tf_exl3_group_10_2_4"),
++            try l.mod.function("tf_exl3_group_10_2_8"),
++            try l.mod.function("tf_exl3_group_12_2_4"),
++            try l.mod.function("tf_exl3_group_12_2_8"),
++        };
+         l.rot_group = try l.mod.function("tf_exl3_rot_group");
+         l.pdl = dependentLaunches(d); // sm_90 and newer; the kernels' waits compile to nothing below
+         if (platform.c.getenv("TF_EXL3_PDL")) |v| l.pdl = !std.mem.eql(u8, std.mem.span(v), "0");
+@@ -218,6 +233,11 @@ pub const Linear = struct {
+ 
+     /// y [m, n] = x [m, k] through the weight; `xh` is fp16 [m, k] scratch, `z` the split partials, `counters` zeroed.
+     pub fn matmul(l: *const Linear, s: Stream, w: Weight, x: u64, x_dtype: DType, m: usize, y: u64, y_dtype: DType, xh: u64, z: u64, counters: u64) !void {
++        return l.matmulStrided(s, w, x, x_dtype, m, y, y_dtype, w.n, xh, z, counters);
++    }
++
++    /// Same as `matmul` with output row stride `o_stride` (elements, >= w.n).
++    pub fn matmulStrided(l: *const Linear, s: Stream, w: Weight, x: u64, x_dtype: DType, m: usize, y: u64, y_dtype: DType, o_stride: usize, xh: u64, z: u64, counters: u64) !void {
+         // Shapes the loader admits (linear.py's k % 128 and n % 128, 1..128 rows) are returned errors here too.
+         if (m < 1 or m > 128) return error.Exl3Shape;
+         if (w.k % 128 != 0 or w.n % 128 != 0) return error.Exl3Shape;
+@@ -255,6 +275,7 @@ pub const Linear = struct {
+         args.add(@as(i32, @intCast(p.sk)));
+         args.add(@as(i32, @intCast(m)));
+         args.add(@as(i32, @intCast(w.k)));
++        args.add(@as(i32, @intCast(o_stride)));
+         switch (how) {
+             .wc => |wi| {
+                 const v = wc_variants[wi];
+@@ -285,6 +306,11 @@ pub const Linear = struct {
+ 
+     /// y_i = x through each of `ws` in one rotation and one launch (a member's own bits); scratch back to back, zeroed.
+     pub fn matmulGroup(l: *const Linear, s: Stream, ws: []const Weight, x: u64, x_dtype: DType, m: usize, ys: []const u64, y_dtype: DType, xh: u64, z: u64, counters: u64) !void {
++        return l.matmulGroupStrided(s, ws, x, x_dtype, m, ys, y_dtype, 0, xh, z, counters);
++    }
++
++    /// Same as `matmulGroup` with shared output row stride `o_stride` (0: each member uses its own `w.n`).
++    pub fn matmulGroupStrided(l: *const Linear, s: Stream, ws: []const Weight, x: u64, x_dtype: DType, m: usize, ys: []const u64, y_dtype: DType, o_stride: usize, xh: u64, z: u64, counters: u64) !void {
+         if (!groupable(ws, m) or ys.len != ws.len) return error.Exl3Group;
+         const k = ws[0].k;
+         var rot: RotGroupC = .{ .x = x, .suh = @splat(0), .xh = @splat(0), .x_dtype = @backingInt(x_dtype), .m = @intCast(m), .k = @intCast(k) };
+@@ -297,7 +323,7 @@ pub const Linear = struct {
+             if (p.sk > 1 and z == 0) return error.Exl3Scratch;
+             rot.suh[i] = w.suh;
+             rot.xh[i] = xh + i * m * k * 2;
+-            g.l[i] = .{ .xh = rot.xh[i], .t = w.trellis, .stride_k = @intCast(w.stride_k), .stride_nb = @intCast(w.stride_nb), .svh = w.svh, .bias = w.bias, .y = y, .z = if (p.sk > 1) zat else 0, .counters = cat, .y_dtype = @backingInt(y_dtype), .n = @intCast(w.n), .sk = @intCast(p.sk), .m = @intCast(m), .k = @intCast(k) };
++            g.l[i] = .{ .xh = rot.xh[i], .t = w.trellis, .stride_k = @intCast(w.stride_k), .stride_nb = @intCast(w.stride_nb), .svh = w.svh, .bias = w.bias, .y = y, .z = if (p.sk > 1) zat else 0, .counters = cat, .y_dtype = @backingInt(y_dtype), .n = @intCast(w.n), .sk = @intCast(p.sk), .m = @intCast(m), .k = @intCast(k), .o_stride = @intCast(if (o_stride > 0) o_stride else w.n) };
+             zat += zBytes(w, m);
+             cat += counterBytes(w);
+             end += @intCast(w.n / 128 * p.sk);
+@@ -310,7 +336,13 @@ pub const Linear = struct {
+         var ga: launch_.Args = .{};
+         ga.add(g);
+         const wk = planOf(ws[0]).wk;
+-        try launch_.launch(l.group[if (wk == 4) 0 else 1], .{ .grid = .{ .x = @intCast(end), .y = 1, .z = 1 }, .block = .{ .x = wk * 32, .y = 1, .z = 1 }, .shared = sharedBytes(ws[0], m), .pdl = l.pdl }, s, &ga);
++        const hidx: usize = switch (ws[0].halves) {
++            8 => 0,
++            10 => 2,
++            12 => 4,
++            else => return error.Exl3Group,
++        };
++        try launch_.launch(l.group[hidx + @as(usize, if (wk == 4) 0 else 1)], .{ .grid = .{ .x = @intCast(end), .y = 1, .z = 1 }, .block = .{ .x = wk * 32, .y = 1, .z = 1 }, .shared = sharedBytes(ws[0], m), .pdl = l.pdl }, s, &ga);
+     }
+ };
+ 
+@@ -358,6 +390,14 @@ pub const Pfdense = struct {
+     }
+ 
+     pub fn matmul(p: *const Pfdense, lin: *const Linear, s: Stream, w: Weight, x: u64, x_dtype: DType, m: usize, y: u64, y_dtype: DType, o_stride: usize, xh: u64) !void {
++        return p.matmulRaw(lin, s, w, x, x_dtype, m, y, @backingInt(y_dtype), o_stride, xh);
++    }
++
++    pub fn matmulQ16(p: *const Pfdense, lin: *const Linear, s: Stream, w: Weight, x: u64, x_dtype: DType, m: usize, y: u64, o_stride: usize, xh: u64) !void {
++        return p.matmulRaw(lin, s, w, x, x_dtype, m, y, 3, o_stride, xh); // OUT_Q16_I32
++    }
++
++    fn matmulRaw(p: *const Pfdense, lin: *const Linear, s: Stream, w: Weight, x: u64, x_dtype: DType, m: usize, y: u64, out_type: c_int, o_stride: usize, xh: u64) !void {
+         if (!supports(w) or m == 0 or xh == 0) return error.Exl3Shape;
+         var r: launch_.Args = .{};
+         r.add(x);
+@@ -375,6 +415,7 @@ pub const Pfdense = struct {
+ 
+         const fn_k = if (w.halves == 10) p.fn_k10 else p.fn_k12;
+         const smem: u32 = if (w.halves == 10) 37888 else 38912; // Lay<K2, false, Cfg<128,2,4,2,2>>::SMEM
++        const group: c_int = if (w.n >= 16384) 8 else if (w.n >= 4096) 4 else 1;
+         var args: launch_.Args = .{};
+         args.add(ArgsC{
+             .xh = xh,
+@@ -388,8 +429,8 @@ pub const Pfdense = struct {
+             .m = @intCast(m),
+             .k = @intCast(w.k),
+             .n = @intCast(w.n),
+-            .group = 1,
+-            .out_type = @backingInt(y_dtype),
++            .group = group,
++            .out_type = out_type,
+         });
+         try launch_.launch(fn_k, .{
+             .grid = .{ .x = @intCast(((m + 127) / 128) * (w.n >> 7)), .y = 1, .z = 1 },
+@@ -399,20 +440,22 @@ pub const Pfdense = struct {
+     }
+ };
+ 
+-/// Members one group launch takes: 2 or 3 4-bit mul1 layers of one K and one warp count, at 1 to 16 rows.
++/// Members one group launch takes: 2 or 3 4/5/6-bit mul1 layers of one width, one K and one warp count, at 1 to 16 rows.
+ pub fn groupable(ws: []const Weight, m: usize) bool {
+     if (ws.len < 2 or ws.len > 3 or m < 1 or m > 16) return false;
++    const h0 = ws[0].halves;
++    if (h0 != 8 and h0 != 10 and h0 != 12) return false;
+     const wk = planOf(ws[0]).wk;
+     if (wk != 4 and wk != 8) return false;
+     for (ws) |w| {
+-        if (w.halves != 8 or w.codebook != .mul1 or w.k != ws[0].k or planOf(w).wk != wk) return false;
++        if (w.halves != h0 or w.codebook != .mul1 or w.k != ws[0].k or planOf(w).wk != wk) return false;
+         if (w.k % 128 != 0 or w.n % 128 != 0 or (w.k / 16) % (planOf(w).sk * wk) != 0) return false;
+     }
+     return true;
+ }
+ 
+ /// linear.cu's LinearArgs, GroupArgs and RotGroupArgs as the kernels read them.
+-const LinearArgsC = extern struct { xh: u64, t: u64, stride_k: i64, stride_nb: i64, svh: u64, bias: u64, y: u64, z: u64, counters: u64, y_dtype: i32, n: i32, sk: i32, m: i32, k: i32 };
++const LinearArgsC = extern struct { xh: u64, t: u64, stride_k: i64, stride_nb: i64, svh: u64, bias: u64, y: u64, z: u64, counters: u64, y_dtype: i32, n: i32, sk: i32, m: i32, k: i32, o_stride: i32 };
+ const GroupArgsC = extern struct { l: [3]LinearArgsC, ends: [3]i32 };
+ const RotGroupC = extern struct { x: u64, suh: [3]u64, xh: [3]u64, x_dtype: i32, m: i32, k: i32 };
+ 
+diff --git a/zig/src/cuda/exl3_experts.zig b/zig/src/cuda/exl3_experts.zig
+index b0ad8b3..302a23a 100644
+--- a/zig/src/cuda/exl3_experts.zig
++++ b/zig/src/cuda/exl3_experts.zig
+@@ -270,10 +270,15 @@ pub const Experts = struct {
+         std.debug.assert(slots >= 1 and slots <= 32 and pick_stride >= slots and y_slot_stride >= slots);
+         if (l.act_mode != 0 and l.act_mode != 1) return error.BadExperts;
+         const plan_g_sk = try plan(d, w, true);
++        const is_mul1 = l.codebook == .mul1;
++        // Dedicated quant-path split-K cutoffs:
++        // - mcg (2.33bpw, K2=4/6): keep original rows>=9 cutoff (C=1 rows<=8 bit-identical).
++        // - mul1 (2.5bpw, K2=5): 2-step bundled load hits 239-242 GB/s at sk=1 from rows>=3, eliminating 4x sc.z split-K traffic.
++        const g_sk_cut: usize = if (is_mul1) 3 else 9;
+         const g_sk: u32 = if (e.gateup_sk_env != 0 and e.gateup_sk_env <= plan_g_sk and d % (16 * e.gateup_sk_env * 4) == 0)
+             e.gateup_sk_env
+-        else if (rows >= 9 and d % (16 * 4) == 0)
+-            1 // At C=2/C=4 wide shared batches (rows>=9, MR=16), sk=1 cuts 4x sc.z DRAM traffic & preserves shared_gu in L2 (-2.28 ms/r C=4) while keeping C=1 rows<=8 bit-identical.
++        else if (rows >= g_sk_cut and d % (16 * 4) == 0)
++            1
+         else
+             plan_g_sk;
+         const d_sk = try plan(w, d, false);
+@@ -305,7 +310,7 @@ pub const Experts = struct {
+         }.f;
+         const ws = prompt.widths(l);
+         const m8 = rows <= 8;
+-        const gu_m8 = rows <= 4;
++        const gu_m8 = if (is_mul1) rows <= 2 else rows <= 4;
+         const gu_fixed = fixedFn(e, l.codebook, ws.gu, gu_m8);
+         const dn_fixed = fixedFn(e, l.codebook, ws.d, m8);
+         if (x_dtype != .bf16 or gu_fixed == null) return error.UnsupportedStrided;
+@@ -472,10 +477,15 @@ pub const Experts = struct {
+         std.debug.assert(l.experts >= 1 and l.experts <= 4096);
+         if (l.act_mode != 0 and l.act_mode != 1) return error.BadExperts; // SwiGLU-OAI runs through Grouped only
+         const plan_g_sk = try plan(d, w, true);
++        const is_mul1 = l.codebook == .mul1;
++        // Dedicated quant-path split-K cutoffs:
++        // - mcg (2.33bpw, K2=4/6): keep original rows>=9 cutoff (C=1 rows<=8 bit-identical).
++        // - mul1 (2.5bpw, K2=5): 2-step bundled load hits 239-242 GB/s at sk=1 from rows>=3, eliminating 4x sc.z split-K traffic.
++        const g_sk_cut: usize = if (is_mul1) 3 else 9;
+         const g_sk: u32 = if (e.gateup_sk_env != 0 and e.gateup_sk_env <= plan_g_sk and d % (16 * e.gateup_sk_env * 4) == 0)
+             e.gateup_sk_env
+-        else if (rows >= 9 and d % (16 * 4) == 0)
+-            1 // At C=2/C=4 wide shared batches (rows>=9, MR=16), sk=1 cuts 4x sc.z DRAM traffic & preserves shared_gu in L2 (-2.28 ms/r C=4) while keeping C=1 rows<=8 bit-identical.
++        else if (rows >= g_sk_cut and d % (16 * 4) == 0)
++            1
+         else
+             plan_g_sk;
+         const d_sk = try plan(w, d, false);
+@@ -507,7 +517,7 @@ pub const Experts = struct {
+         }.f;
+         const ws = prompt.widths(l);
+         const m8 = rows <= 8;
+-        const gu_m8 = rows <= 4;
++        const gu_m8 = if (is_mul1) rows <= 2 else rows <= 4;
+         const gu_fixed = fixedFn(e, l.codebook, ws.gu, gu_m8);
+         const dn_fixed = fixedFn(e, l.codebook, ws.d, m8);
+         const shared_rot = l.shared_input and x_dtype == .bf16 and gu_fixed != null;
+diff --git a/zig/src/families/glm/cuda_copy_policy.zig b/zig/src/families/glm/cuda_copy_policy.zig
+index a1bb4fd..8037a0a 100644
+--- a/zig/src/families/glm/cuda_copy_policy.zig
++++ b/zig/src/families/glm/cuda_copy_policy.zig
+@@ -5,14 +5,21 @@ const engine = @import("cuda_engine.zig");
+ /// With DFlash2: a window's ms by rows on two GB10s (EXL3, TF_GLM_PROF: 86 to 107 ms at 5 to 8), shared as glm_cuda's.
+ pub const window_costs = costTable(@import("cuda_forward.zig").window_rows, 52.0, 6.8);
+ pub const shared_costs = costTable(engine.shared_rows, 76.0, 4.1);
+-/// On one GB10 (TP=1, EXL3 2.33bpw, v9): measured ~55.5 ms at 1 row, +6.50 ms/row (constant slope = causally prefix-separable).
++/// On one GB10 (TP=1, EXL3 2.33bpw mcg + mm8 dense, v9): measured ~55.5 ms at 1 row, +6.50 ms/row.
+ pub const window_costs_tp1 = costTable(@import("cuda_forward.zig").window_rows, 55.5, 6.50);
+-/// Shared TP=1 verify tables (v11, per-concurrency linear tables — no concave knee under irrevocable causal_stop):
++/// Shared TP=1 verify tables for mcg (v11, per-concurrency linear tables — no concave knee under irrevocable causal_stop):
+ /// S=2: 5.65 ms/row, S=3: 5.15 ms/row, S>=4: 4.70 ms/row flat across all w>=4.
+ pub const shared_costs_tp1 = piecewiseCostTable(engine.shared_rows, 55.5, 8, 5.45, 4.70);
+ pub const shared_costs_tp1_s2 = costTable(engine.shared_rows, 55.5, 5.65);
+ pub const shared_costs_tp1_s3 = costTable(engine.shared_rows, 55.5, 5.15);
+ pub const shared_costs_tp1_s4 = costTable(engine.shared_rows, 55.5, 4.70);
++/// On one GB10 (TP=1, EXL3 2.5bpw mul1 + native 5/6-bit EXL3 dense): lower fixed base (~44 ms, 5/6-bit dense/head)
++/// with higher per-row routed slope (2.5bpw mul1 + non-shared suh): C=1 7.00, S=2 6.05, S=3 5.50, S>=4 5.00 ms/row.
++pub const window_costs_tp1_mul1 = costTable(@import("cuda_forward.zig").window_rows, 44.0, 7.00);
++pub const shared_costs_tp1_mul1 = piecewiseCostTable(engine.shared_rows, 44.0, 8, 5.80, 5.00);
++pub const shared_costs_tp1_mul1_s2 = costTable(engine.shared_rows, 44.0, 6.05);
++pub const shared_costs_tp1_mul1_s3 = costTable(engine.shared_rows, 44.0, 5.50);
++pub const shared_costs_tp1_mul1_s4 = costTable(engine.shared_rows, 44.0, 5.00);
+ 
+ fn costTable(comptime n: usize, comptime one: f64, comptime row: f64) [n]lanes.config.Cost {
+     var c: [n]lanes.config.Cost = undefined;
+diff --git a/zig/src/families/glm/cuda_engine.zig b/zig/src/families/glm/cuda_engine.zig
+index 2fdd6a9..19ebe1a 100644
+--- a/zig/src/families/glm/cuda_engine.zig
++++ b/zig/src/families/glm/cuda_engine.zig
+@@ -240,6 +240,12 @@ pub const Engine = struct {
+         errdefer e.shared_buf.free();
+         errdefer @import("cuda_load_owner.zig").drain(stream, d);
+         try e.stream.synchronize();
++        if (e.share.rank == 0) {
++            std.log.info("glm: quant path: {s} (dense: {s})", .{
++                @tagName(e.w.quantPath()),
++                if (e.w.hasExl3Dense()) "native-exl3" else "mm8",
++            });
++        }
+         return e;
+     }
+ 
+diff --git a/zig/src/families/glm/cuda_kda_block.zig b/zig/src/families/glm/cuda_kda_block.zig
+index a9df06a..bf0cb86 100644
+--- a/zig/src/families/glm/cuda_kda_block.zig
++++ b/zig/src/families/glm/cuda_kda_block.zig
+@@ -119,8 +119,12 @@ pub fn project(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, x: u64,
+         .split => |sp| { // each part on its own kernel into its columns of s.p: one row straight there, more through tmp
+             // cc-defer: two row copies a window; an output row stride on the lane and glm_mm if a profile flags them
+             const one = rows == 1;
+-            try projection.matmul(set, stream, sp.qkv, x, x_stride, if (one) s.p else s.tmp, s.mm_part, rows, fa, l.dims, false);
+-            if (!one) try columns(set, stream, s.tmp, fa, s.p, w, rows);
++            if (sp.qkv == .exl3) {
++                try projection.matmulStrided(set, stream, sp.qkv, x, x_stride, s.p, w, s.mm_part, rows, fa, l.dims, false);
++            } else {
++                try projection.matmul(set, stream, sp.qkv, x, x_stride, if (one) s.p else s.tmp, s.mm_part, rows, fa, l.dims, false);
++                if (!one) try columns(set, stream, s.tmp, fa, s.p, w, rows);
++            }
+             // the bf16 rest (2 * dk + heads wide) tiles with the stack, or stays row-major with it when uneven
+             try b16.matmul(selected, stream, x, x_stride, sp.rest, if (one) s.p + fa * 2 else s.tmp, s.mm_part, rows, w - fa, l.dims, false);
+             if (!one) try columns(set, stream, s.tmp, w - fa, s.p + fa * 2, w, rows);
+diff --git a/zig/src/families/glm/cuda_lanes.zig b/zig/src/families/glm/cuda_lanes.zig
+index a5e8b72..247802f 100644
+--- a/zig/src/families/glm/cuda_lanes.zig
++++ b/zig/src/families/glm/cuda_lanes.zig
+@@ -105,6 +105,7 @@ fn allocLambdaOn() bool {
+         const costs = if (block) null else if (self.costs) |*c| c else null;
+         const sharing = drafting and !self.alone;
+         const tp1 = self.x.e.share.world == 1;
++        const mul1_native = self.x.e.w.quantPath() == .mul1 and self.x.e.w.hasExl3Dense();
+         return .{
+             .fixed_draft_block = block,
+             .global_lambda = block and tp1 and allocLambdaOn(),
+@@ -120,14 +121,19 @@ fn allocLambdaOn() bool {
+             .shared_step_ms = if (costs == null) null else 0,
+             .draft_probabilities = block or self.mtp_confidence != null, // chances size each window (DFlash2's by the costs)
+             .draft_confidence = if (block) null else self.mtp_confidence,
+-            .window_costs = if (costs) |c| &c.window else if (block) (if (tp1) &copy_policy.window_costs_tp1 else &copy_policy.window_costs) else &.{},
+-            .shared_costs = if (block) (if (tp1) &copy_policy.shared_costs_tp1 else &copy_policy.shared_costs) else &.{}, // DFlash2's shared rounds keep main's prices
+-            .shared_costs_by_s = if (block and tp1) .{
++            .window_costs = if (costs) |c| &c.window else if (block) (if (tp1) (if (mul1_native) &copy_policy.window_costs_tp1_mul1 else &copy_policy.window_costs_tp1) else &copy_policy.window_costs) else &.{},
++            .shared_costs = if (block) (if (tp1) (if (mul1_native) &copy_policy.shared_costs_tp1_mul1 else &copy_policy.shared_costs_tp1) else &copy_policy.shared_costs) else &.{}, // DFlash2's shared rounds keep main's prices
++            .shared_costs_by_s = if (block and tp1) (if (mul1_native) .{
++                &copy_policy.shared_costs_tp1_mul1_s2,
++                &copy_policy.shared_costs_tp1_mul1_s3,
++                &copy_policy.shared_costs_tp1_mul1_s4,
++                &copy_policy.shared_costs_tp1_mul1_s4,
++            } else .{
+                 &copy_policy.shared_costs_tp1_s2,
+                 &copy_policy.shared_costs_tp1_s3,
+                 &copy_policy.shared_costs_tp1_s4,
+                 &copy_policy.shared_costs_tp1_s4,
+-            } else .{ &.{}, &.{}, &.{}, &.{} },
++            }) else .{ &.{}, &.{}, &.{}, &.{} },
+             .window_costs_lone = costs != null, // timed windows are one stream's: shared rounds keep the rule they had
+             .shared_drafts = if (block) 0 else shared_head_drafts,
+             .floor_rates = !block, // a chain's step costs a forward: --mtp-confidence cuts the rates' depth, not max_drafts
+diff --git a/zig/src/families/glm/cuda_proj.zig b/zig/src/families/glm/cuda_proj.zig
+index bc8abef..2be93ea 100644
+--- a/zig/src/families/glm/cuda_proj.zig
++++ b/zig/src/families/glm/cuda_proj.zig
+@@ -16,10 +16,18 @@ pub const Proj = union(enum) { bf16: u64, fp8g: cuda.qmmf.Weight, mxfp8: cuda.qm
+ 
+ /// x [m][k] (rows `x_stride` apart) by `w` into out [m][n]: bf16, or fp32 with `wide`; `part` the bf16 path's slices.
+ pub fn matmul(set: glue.Set, stream: cuda.Stream, w: Proj, x: u64, x_stride: usize, out: u64, part: u64, m: usize, n: usize, k: usize, wide: bool) !void {
++    return matmulStrided(set, stream, w, x, x_stride, out, n, part, m, n, k, wide);
++}
++
++/// Same as `matmul` with output row stride `o_stride` (elements, >= n; supported directly by `.exl3`).
++pub fn matmulStrided(set: glue.Set, stream: cuda.Stream, w: Proj, x: u64, x_stride: usize, out: u64, o_stride: usize, part: u64, m: usize, n: usize, k: usize, wide: bool) !void {
+     switch (w) {
+-        .bf16 => |p| return b16.matmul(set, stream, x, x_stride, p, out, part, m, n, k, wide),
++        .bf16 => |p| {
++            if (o_stride != n) return error.ShapeMismatch;
++            return b16.matmul(set, stream, x, x_stride, p, out, part, m, n, k, wide);
++        },
+         .fp8g, .mxfp8 => |q| {
+-            if (q.n != n or q.k != k) return error.ShapeMismatch;
++            if (o_stride != n or q.n != n or q.k != k) return error.ShapeMismatch;
+             const lane = set.linear.lane orelse return error.FormatNotLoaded;
+             // GB10's lane meets its K slices in a cluster; a GPU that sums them in memory would need partials held here
+             if (lane.partBytes(m, q) != 0) return error.SlicePartialsNotHeld;
+@@ -35,7 +43,7 @@ pub fn matmul(set: glue.Set, stream: cuda.Stream, w: Proj, x: u64, x_stride: usi
+                 if (pw.k != k) return error.ShapeMismatch;
+                 total_n += pw.n;
+             }
+-            if (total_n != n or ex.len == 0) return error.ShapeMismatch;
++            if (total_n != n or o_stride < n or ex.len == 0) return error.ShapeMismatch;
+             var x_in = x;
+             if (m > 1 and x_stride != k) {
+                 const cr = set.copy_rows orelse return error.FormatNotLoaded;
+@@ -52,25 +60,25 @@ pub fn matmul(set: glue.Set, stream: cuda.Stream, w: Proj, x: u64, x_stride: usi
+             }
+             const elem_bytes: usize = if (wide) 4 else 2;
+             const y_dtype: cuda.exl3.DType = if (wide) .f32 else .bf16;
++            const parts = ex.parts[0..ex.len];
++            if (m <= 16 and ex.len > 1 and cuda.exl3.groupable(parts, m)) {
++                var ys: [3]u64 = undefined;
++                var n_off: usize = 0;
++                for (parts, 0..) |pw, j| {
++                    ys[j] = out + n_off * elem_bytes;
++                    n_off += pw.n;
++                }
++                try lin.matmulGroupStrided(stream, parts, x_in, .bf16, m, ys[0..ex.len], y_dtype, o_stride, sc.xh, sc.z, sc.counters);
++                return;
++            }
+             var n_off: usize = 0;
+-            for (ex.parts[0..ex.len]) |pw| {
++            for (parts) |pw| {
+                 const out_p = out + n_off * elem_bytes;
+-                if (m <= 128 and (ex.len == 1 or m == 1)) {
+-                    try lin.matmul(stream, pw, x_in, .bf16, m, out_p, y_dtype, sc.xh, sc.z, sc.counters);
+-                } else if (m <= 16 and ex.len > 1 and sc.out_tmp != 0) {
+-                    const cr = set.copy_rows orelse return error.FormatNotLoaded;
+-                    try lin.matmul(stream, pw, x_in, .bf16, m, sc.out_tmp, y_dtype, sc.xh, sc.z, sc.counters);
+-                    var ca: cuda.Args = .{};
+-                    ca.add(sc.out_tmp);
+-                    ca.add(@as(c_longlong, @intCast(pw.n * elem_bytes)));
+-                    ca.add(out_p);
+-                    ca.add(@as(c_longlong, @intCast(n * elem_bytes)));
+-                    ca.add(@as(c_int, @intCast(m)));
+-                    ca.add(@as(c_int, @intCast(pw.n * elem_bytes)));
+-                    try cuda_pdl.launch(cr, .{ .grid = .{ .x = @intCast((m * pw.n * elem_bytes + 255) / 256) }, .block = .{ .x = 256 } }, stream, &ca);
++                if (m <= 128) {
++                    try lin.matmulStrided(stream, pw, x_in, .bf16, m, out_p, y_dtype, o_stride, sc.xh, sc.z, sc.counters);
+                 } else {
+                     const pfd = set.exl3_pfd orelse return error.FormatNotLoaded;
+-                    try pfd.matmul(lin, stream, pw, x_in, .bf16, m, out_p, y_dtype, n, sc.xh);
++                    try pfd.matmul(lin, stream, pw, x_in, .bf16, m, out_p, y_dtype, o_stride, sc.xh);
+                 }
+                 n_off += pw.n;
+             }
+@@ -81,6 +89,7 @@ pub fn matmul(set: glue.Set, stream: cuda.Stream, w: Proj, x: u64, x_stride: usi
+ pub fn canMatmulQ16(set: glue.Set, w: Proj, m: usize, n: usize, k: usize) bool {
+     return switch (w) {
+         .bf16 => |p| b16.canMatmulQ16(set, p, m, n, k),
++        .exl3 => |ex| ex.len == 1 and m > 128 and ex.parts[0].n == n and ex.parts[0].k == k and set.exl3_pfd != null and set.exl3_linear != null and cuda.exl3.Pfdense.supports(ex.parts[0]),
+         else => false,
+     };
+ }
+@@ -88,6 +97,27 @@ pub fn canMatmulQ16(set: glue.Set, w: Proj, m: usize, n: usize, k: usize) bool {
+ pub fn matmulQ16(set: glue.Set, stream: cuda.Stream, w: Proj, x: u64, x_stride: usize, out: u64, part: u64, m: usize, n: usize, k: usize) !void {
+     return switch (w) {
+         .bf16 => |p| b16.matmulQ16(set, stream, x, x_stride, p, out, part, m, n, k),
++        .exl3 => |ex| {
++            if (ex.len != 1 or m <= 128 or ex.parts[0].n != n or ex.parts[0].k != k) return error.ShapeMismatch;
++            const lin = set.exl3_linear orelse return error.FormatNotLoaded;
++            const pfd = set.exl3_pfd orelse return error.FormatNotLoaded;
++            const sc = set.exl3_scratch;
++            var x_in = x;
++            if (x_stride != k) {
++                const cr = set.copy_rows orelse return error.FormatNotLoaded;
++                if (sc.x_tmp == 0) return error.Exl3Scratch;
++                var ca: cuda.Args = .{};
++                ca.add(x);
++                ca.add(@as(c_longlong, @intCast(x_stride * 2)));
++                ca.add(sc.x_tmp);
++                ca.add(@as(c_longlong, @intCast(k * 2)));
++                ca.add(@as(c_int, @intCast(m)));
++                ca.add(@as(c_int, @intCast(k * 2)));
++                try cuda_pdl.launch(cr, .{ .grid = .{ .x = @intCast((m * k * 2 + 255) / 256) }, .block = .{ .x = 256 } }, stream, &ca);
++                x_in = sc.x_tmp;
++            }
++            return pfd.matmulQ16(lin, stream, ex.parts[0], x_in, .bf16, m, out, n, sc.xh);
++        },
+         else => error.BadShape,
+     };
+ }
+diff --git a/zig/src/families/glm/cuda_state.zig b/zig/src/families/glm/cuda_state.zig
+index 0b91d86..17cb01c 100644
+--- a/zig/src/families/glm/cuda_state.zig
++++ b/zig/src/families/glm/cuda_state.zig
+@@ -460,15 +460,24 @@ pub const Buffers = struct {
+         return out;
+     }
+ 
+-    fn scanExl3Proj(proj: @import("cuda_proj.zig").Proj, m_cap: usize, max_k: *usize, max_z: *usize, max_c: *usize, max_out_tmp: *usize, has: *bool) void {
++    fn scanExl3Proj(proj: @import("cuda_proj.zig").Proj, m_cap: usize, max_xh_elems: *usize, max_k: *usize, max_z: *usize, max_c: *usize, has: *bool) void {
+         switch (proj) {
+             .exl3 => |ex| {
+                 has.* = true;
++                var sum_z: usize = 0;
++                var sum_c: usize = 0;
++                const grp_m = @min(m_cap, 16);
+                 for (ex.parts[0..ex.len]) |pw| {
+                     max_k.* = @max(max_k.*, pw.k);
+                     max_z.* = @max(max_z.*, cuda.exl3.Linear.zBytes(pw, m_cap));
+                     max_c.* = @max(max_c.*, cuda.exl3.Linear.counterBytes(pw));
+-                    if (ex.len > 1) max_out_tmp.* = @max(max_out_tmp.*, pw.n * 4);
++                    sum_z += cuda.exl3.Linear.zBytes(pw, grp_m);
++                    sum_c += cuda.exl3.Linear.counterBytes(pw);
++                }
++                if (ex.len > 1) {
++                    max_z.* = @max(max_z.*, sum_z);
++                    max_c.* = @max(max_c.*, sum_c);
++                    max_xh_elems.* = @max(max_xh_elems.*, @as(usize, ex.len) * grp_m * ex.parts[0].k);
+                 }
+             },
+             else => {},
+@@ -478,54 +487,53 @@ pub const Buffers = struct {
+     fn initExl3Scratch(d: *const cuda.Driver, w: *const weights.Weights, rows: usize, out: *Buffers) !void {
+         const m_cap = @min(rows, 128);
+         var has = false;
++        var max_xh_elems: usize = 0;
+         var max_k: usize = 0;
+         var max_z: usize = 0;
+         var max_c: usize = 0;
+-        var max_out_tmp: usize = 0;
+         for (w.layers) |l| {
+             switch (l.mixer) {
+                 .kda => |k| {
+                     switch (k.proj) {
+-                        .split => |sp| scanExl3Proj(sp.qkv, m_cap, &max_k, &max_z, &max_c, &max_out_tmp, &has),
++                        .split => |sp| scanExl3Proj(sp.qkv, m_cap, &max_xh_elems, &max_k, &max_z, &max_c, &has),
+                         .bf16 => {},
+                     }
+-                    scanExl3Proj(k.o, m_cap, &max_k, &max_z, &max_c, &max_out_tmp, &has);
++                    scanExl3Proj(k.o, m_cap, &max_xh_elems, &max_k, &max_z, &max_c, &has);
+                 },
+                 .mla => |a| {
+-                    scanExl3Proj(a.proj, m_cap, &max_k, &max_z, &max_c, &max_out_tmp, &has);
+-                    scanExl3Proj(a.q_b, m_cap, &max_k, &max_z, &max_c, &max_out_tmp, &has);
+-                    scanExl3Proj(a.index.kw, m_cap, &max_k, &max_z, &max_c, &max_out_tmp, &has);
+-                    scanExl3Proj(a.index.qb, m_cap, &max_k, &max_z, &max_c, &max_out_tmp, &has);
+-                    scanExl3Proj(a.o, m_cap, &max_k, &max_z, &max_c, &max_out_tmp, &has);
++                    scanExl3Proj(a.proj, m_cap, &max_xh_elems, &max_k, &max_z, &max_c, &has);
++                    scanExl3Proj(a.q_b, m_cap, &max_xh_elems, &max_k, &max_z, &max_c, &has);
++                    scanExl3Proj(a.index.kw, m_cap, &max_xh_elems, &max_k, &max_z, &max_c, &has);
++                    scanExl3Proj(a.index.qb, m_cap, &max_xh_elems, &max_k, &max_z, &max_c, &has);
++                    scanExl3Proj(a.o, m_cap, &max_xh_elems, &max_k, &max_z, &max_c, &has);
+                 },
+             }
+             switch (l.ffn) {
+                 .moe => |m| {
+-                    scanExl3Proj(m.shared_gu, m_cap, &max_k, &max_z, &max_c, &max_out_tmp, &has);
+-                    scanExl3Proj(m.shared_down, m_cap, &max_k, &max_z, &max_c, &max_out_tmp, &has);
++                    scanExl3Proj(m.shared_gu, m_cap, &max_xh_elems, &max_k, &max_z, &max_c, &has);
++                    scanExl3Proj(m.shared_down, m_cap, &max_xh_elems, &max_k, &max_z, &max_c, &has);
+                 },
+                 .dense => |dm| switch (dm.w) {
+                     .proj => |pr| {
+-                        scanExl3Proj(pr.gu, m_cap, &max_k, &max_z, &max_c, &max_out_tmp, &has);
+-                        scanExl3Proj(pr.down, m_cap, &max_k, &max_z, &max_c, &max_out_tmp, &has);
++                        scanExl3Proj(pr.gu, m_cap, &max_xh_elems, &max_k, &max_z, &max_c, &has);
++                        scanExl3Proj(pr.down, m_cap, &max_xh_elems, &max_k, &max_z, &max_c, &has);
+                     },
+                     else => {},
+                 },
+             }
+         }
+-        scanExl3Proj(w.head, m_cap, &max_k, &max_z, &max_c, &max_out_tmp, &has);
++        scanExl3Proj(w.head, m_cap, &max_xh_elems, &max_k, &max_z, &max_c, &has);
+         if (!has) return;
+         const align256 = struct {
+             fn f(x: usize) usize {
+                 return std.mem.alignForward(usize, @max(x, 256), 256);
+             }
+         }.f;
+-        const xh_b = align256(rows * max_k * 2);
++        const xh_b = align256(@max(rows * max_k, max_xh_elems) * 2);
+         const z_b = align256(max_z);
+         const c_b = align256(max_c);
+         const xt_b = if (rows > 1) align256(rows * max_k * 2) else 256;
+-        const ot_b = if (rows > 1 and max_out_tmp > 0) align256(@min(rows, 16) * max_out_tmp) else 256;
+-        const total = xh_b + z_b + c_b + xt_b + ot_b;
++        const total = xh_b + z_b + c_b + xt_b;
+         var buf = try cuda.DeviceBuffer.alloc(d, total);
+         errdefer buf.free();
+         const base = buf.ptr;
+@@ -536,7 +544,7 @@ pub const Buffers = struct {
+             .z = base + xh_b,
+             .counters = base + xh_b + z_b,
+             .x_tmp = base + xh_b + z_b + c_b,
+-            .out_tmp = base + xh_b + z_b + c_b + xt_b,
++            .out_tmp = 0,
+         };
+     }
+ 
+diff --git a/zig/src/families/glm/cuda_weights.zig b/zig/src/families/glm/cuda_weights.zig
+index 6b0b795..4dc43a1 100644
+--- a/zig/src/families/glm/cuda_weights.zig
++++ b/zig/src/families/glm/cuda_weights.zig
+@@ -61,6 +61,37 @@ pub const Weights = struct {
+         for (w.named.items) |n| if (std.mem.eql(u8, n.name, name)) return n;
+         return null;
+     }
++
++    pub const QuantPath = enum { mcg, mul1, other };
++
++    /// Runtime quant path derived from the loaded routed experts' codebook (`mcg` vs `mul1` vs non-EXL3).
++    pub fn quantPath(w: *const Weights) QuantPath {
++        for (w.layers) |l| switch (l.ffn) {
++            .moe => |m| if (m.exl3) |x3| return switch (x3.codebook) {
++                .mcg => .mcg,
++                .mul1 => .mul1,
++                else => .other,
++            },
++            .dense => {},
++        };
++        return .other;
++    }
++
++    /// Whether non-expert dense projections loaded as native EXL3 (e.g. 5/6-bit mul1 dense + head).
++    pub fn hasExl3Dense(w: *const Weights) bool {
++        if (w.head == .exl3) return true;
++        for (w.layers) |l| {
++            switch (l.mixer) {
++                .kda => |k| if (k.o == .exl3) return true,
++                .mla => |a| if (a.o == .exl3 or a.proj == .exl3) return true,
++            }
++            switch (l.ffn) {
++                .moe => |m| if (m.shared_gu == .exl3 or m.shared_down == .exl3) return true,
++                .dense => |dm| if (dm.w == .proj and (dm.w.proj.gu == .exl3 or dm.w.proj.down == .exl3)) return true,
++            }
++        }
++        return false;
++    }
+ };
+ /// Host bf16 from fp32: round to nearest even (torch's float -> bfloat16), NaN kept quiet.
+ const toBf16 = core.bf16_round.bits;
