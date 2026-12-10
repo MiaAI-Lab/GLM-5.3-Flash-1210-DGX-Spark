@@ -106,7 +106,7 @@ VRAM and system RAM share one 128 GB unified LPDDR5X pool per Spark. The engine 
 | **`TP=2` · `2.5bpw`** (`./start-tp2.sh`) | `54.86 GiB` | **`1M`** (`1,048,576`) | **4 streams** (`431 MiB` fixed/stream; 4× full `1M`) | **`4.20M` tokens** (`8,196` pages · `27.20 GiB`) | `5.0 GiB` / `6.5 GiB` |
 | **`TP=2` · `4bpw`** (`QUANT=4bpw ./start-tp2.sh`) | `81.44 GiB` | **`1M`** (`1,048,576`) | **4 streams** (`455 MiB` fixed/stream; 2× full `1M`) | **`2.77M` tokens** (`5,415` pages · `17.97 GiB`) | `5.0 GiB` / `6.5 GiB` |
 
-- **Prompt cache (`CACHE_FIRST=1`):** Reserves `PROMPT_CACHE_GIB` (`1.0 GiB` at `TP=1`, `5.0 GiB` at `TP=2`) on device before sizing KV windows. Cache hits align to the prompt pass grid.
+- **Prompt cache (`CACHE_FIRST=1`, `KV_SHARE=2` on `TP=1`):** Reserves `PROMPT_CACHE_GIB` (`1.0 GiB` at `TP=1`, `5.0 GiB` at `TP=2`) on device before sizing KV windows. With `KV_SHARE=2` (`TF_KV_SHARE=2`), kept prompts reference pages directly in the shared KV pool while only their fixed recurrent snapshot (`~438 MiB` per state) counts against `PROMPT_CACHE_GIB`—avoiding the ~91.5K-token copy-cache cliff where `438 MiB + 6.80 KiB/tok` exceeds `1024 MiB`. For 3–4 heavy concurrent agent streams at `TP=1`, set `KV_SHARE=4` with `PROMPT_CACHE_GIB=2` (`~1.4 GiB` of KV pool pages); set `KV_SHARE=0` to revert to copy-based caching.
 - **Host tier (`HOST_CACHE_GIB=0`):** Kept off on GB10 because host RAM and GPU memory are the same physical LPDDR5X pool.
 - **Disk prompt cache (`LEARN_GIB=0`):** Set e.g. `LEARN_GIB=30` to persist prompt states under `CACHE_DIR/learn` across evictions/restarts.
 - **Memory guard (`MEMGUARD=1`):** Monitors available RAM every `2s` on active Spark(s) and runs `./stop.sh` if any stays below `2.5 GiB` for `4s` to prevent OS OOM hangs.
@@ -127,7 +127,8 @@ Settings load in order: [scripts/config.sh](scripts/config.sh) defaults < `.env`
 | `KV` / `KV_PAGES` | `fp8` / `on` | Shared FP8 KV page pool |
 | `DENSE` / `HEAD` | `q8` / `q8` (`TP=1`) or `bf16` (`TP=2`) | Quantization for BF16 dense/head linears (native EXL3 dense/head stays native EXL3) |
 | `MEMORY_RESERVE_GIB` | `4.5` (`TP=1`) / `6.5` (`TP=2`) | Memory reserved for OS/host |
-| `PROMPT_CACHE_GIB` | `1` | Device prompt cache budget in GiB (`CACHE_FIRST=1`) |
+| `PROMPT_CACHE_GIB` | `1` (`TP=1`) / `5` (`TP=2`) | Device prompt cache budget in GiB (`CACHE_FIRST=1`; holds recurrent snapshots when `KV_SHARE>0`) |
+| `KV_SHARE` | `2` (`TP=1`) / `0` (`TP=2`) | Prompt states kept over the shared KV page pool (`TF_KV_SHARE`); avoids the ~91.5K `1 GiB` copy-cache cliff (`0` = off; use `4` with `PROMPT_CACHE_GIB=2` for 4 concurrent sessions) |
 | `PREFILL_SHARE` | `0.68` | Prefill share when decoding runs concurrently (`1` = no decode interleaving) |
 | `L2PF` / `L2PF_SITES` | `1` / `f` | L2 weight prefetch on decode (`f` site is tuned for `TP=1` GB10) |
 | `VISION` | `1` | Enable image + video inputs (`WITH_VIDEO=1` by default, `VISION_MAX_IMAGES=50`, max `64`) |
@@ -156,6 +157,7 @@ Any exported `TF_*` or `TENSORFOLD_*` variable (including `TENSORFOLD_API_KEY`) 
 - **Container OOM / `memguard`:** Raise `MEMORY_RESERVE_GIB`, lower `CONTEXT` or `PARALLEL`, or set `VISION=0`.
 - **Raw `<tool_call>` text in agent replies:** Export `TF_TOOL_CALL_GUARD=1` in `scripts/local.sh` and `./start.sh restart`.
 - **Long-context (>300K) retrieval with thinking off:** Pass `enable_thinking: true` on the request or set `THINKING=1`.
+- **Sustained long-context thermals on DGX Spark:** GB10 decode is LPDDR5X-bandwidth bound, so capping the GPU boost clock with `sudo nvidia-smi -pm 1 && sudo nvidia-smi -lgc 300,2200` (or `2000`) cuts peak prefill power (`-29%` to `-45%`) and ACPI SoC temps (`-9 °C` to `-18 °C`) with virtually zero decode `tok/s` impact (`+5%` to `+12%` on cold prefills only).
 
 ## Credits & License
 

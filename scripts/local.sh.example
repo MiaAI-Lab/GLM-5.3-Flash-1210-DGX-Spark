@@ -22,7 +22,8 @@ DENSE=q8                      # bf16: the checkpoint's dense weights as stored (
 # GB10 budgets from host memory, so everything else the Spark runs competes with the engine.
 # MEMORY_RESERVE_GIB=6.5
 HOST_CACHE_GIB=0              # the pinned host prompt tier is the same memory as the KV pool here: keep it off
-# PROMPT_CACHE_GIB=3          # device pages for kept prompt states, set aside first (CACHE_FIRST=1, the default)
+# PROMPT_CACHE_GIB=1          # device prompt cache budget (holds ~438 MiB/state snapshots when KV_SHARE>0)
+# KV_SHARE=2                  # default on TP=1: keeps KV rows in the shared pool (avoids ~91.5K cache cliff); use KV_SHARE=4 PROMPT_CACHE_GIB=2 for 4 concurrent sessions, or 0 for copy-based cache
 # THINKING=1
 # VISION=0
 # SERVE_EXTRA_ARGS='--top-k 20'
