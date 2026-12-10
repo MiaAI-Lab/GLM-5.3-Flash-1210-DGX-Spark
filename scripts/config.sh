@@ -273,6 +273,15 @@ LEARN_MIN_FREE_GIB="${LEARN_MIN_FREE_GIB:-15}"
 # (1-4% decode). Needs KV=fp8, KV pages, DFlash2 or no drafter, PARALLEL above 1. The pool then takes most of the
 # room: pair it with CACHE_FIRST=1 PROMPT_CACHE_GIB so long conversations stay kept. 0 (default): off, as before.
 KV_SHARD="${KV_SHARD:-0}"
+# KV_SHARE (TF_KV_SHARE): keep prompt states' KV rows directly as pages in the shared KV pool instead of copying them
+# into the PROMPT_CACHE_GIB buffer; only each kept state's fixed recurrent snapshot (~438 MiB on GLM-5.3-Flash) sits
+# in PROMPT_CACHE_GIB. On TP=1, copy-based PROMPT_CACHE_GIB=1 (1024 MiB) overflows at ~91.5K tokens (438 MiB + 6.80 KiB/tok),
+# forcing repeated cold re-prefills on long agentic sessions. Default 2 on TP=1 fits inside PROMPT_CACHE_GIB=1 (~0.9 GiB,
+# 2 concurrent cached sessions, ~24 MiB KV pool cost); raise to KV_SHARE=4 PROMPT_CACHE_GIB=2 for 4 concurrent sessions,
+# or set KV_SHARE=0 for off.
+if [[ -n "${TF_KV_SHARE:-}" ]]; then KV_SHARE="${KV_SHARE:-$TF_KV_SHARE}"
+elif [[ "$TP" == 1 && "$KV_PAGES" == on ]]; then KV_SHARE="${KV_SHARE:-2}"
+else KV_SHARE="${KV_SHARE:-0}"; fi
 # L2PF (TF_GLM_L2PF, built into TensorFold 1.3.0): each decode window reads the next layer's mixer weights, this
 # layer's router and KDA's o_proj into L2 on a side stream while the gathers and chains run (not the EXL3 routed
 # experts). The engine turns it on by itself on a GB10 when the variable is unset, so the launchers always pass it.
