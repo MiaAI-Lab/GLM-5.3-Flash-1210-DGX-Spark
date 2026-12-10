@@ -1,5 +1,12 @@
 # Changelog
 
+- **2026-12-10 (fix)** -- Engine patch `0095`: TP=2 prefill deadlocked both GPUs on any prefill piece of
+  exactly 127 rows (issue #5). `useBf16Part` chose a piece's BF16-vs-fp32 partial-exchange path from the
+  calling rank's own row share (`canGlueZeroCopy` needs >= 64 rows), so a 127-row piece splitting 64/63
+  put rank 0 on BF16 and rank 1 on fp32; the mismatched NCCL send/recv datatypes deadlocked both ranks.
+  `useBf16Part` now decides on the smallest share any rank gets (`n / world`), keeping BF16 for all
+  pieces with both shares >= 64 and falling back cleanly to fp32 on 127-row pieces.
+
 - **2026-12-10 (fixes)** -- Engine patch `0094`: TP=2 pieced overlap no longer corrupts MLA queries at
   the 128-row piece boundary (issue #3). The released path runs `absorb_q` separately for piece 0 and
   the tail; those ranges make forced tool calls fail the reply grammar, automatic tool calls emit

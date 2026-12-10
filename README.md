@@ -15,7 +15,7 @@
 
 Serves **GLM-5.3-Flash** from an EXL3 checkpoint on **1× or 2× NVIDIA DGX Spark** (GB10, `sm_121`, 128 GB unified memory per Spark, `TP=1` via `./start.sh` or `TP=2` over ConnectX-7 RoCE v2 + NFS via `./start-tp2.sh`) using TensorFold's native Zig/CUDA server (`tensorfold-native`), with FP8 paged KV cache, DFlash2 speculative decoding, and vision support.
 
-- **Engine:** [TensorFold](https://github.com/ashhart/TensorFold) commit `81de26f6` + **94 engine patches** ([patches/engine/](patches/engine/)), built in Docker with Zig `0.17.0` for `sm_121`.
+- **Engine:** [TensorFold](https://github.com/ashhart/TensorFold) commit `81de26f6` + **95 engine patches** ([patches/engine/](patches/engine/)), built in Docker with Zig `0.17.0` for `sm_121`.
 - **Dual-path EXL3 (`mcg` + `mul1`):** Automatically detects the loaded checkpoint's codebook at startup (`mcg` vs `mul1`) and dispatches dedicated GB10-tuned prefill, decode, L2 prefetch, and DFlash2 cost-table paths for each.
 - **Checkpoints (auto-downloaded from Hugging Face by default):**
   - `QUANT=2.5bpw` (default for both `TP=1` and `TP=2`): [`Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw`](https://huggingface.co/Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw) (`mul1` 2.5bpw routed experts + native 5/6-bit `mul1` EXL3 dense/attention/`lm_head`, ~94.8 GiB on disk, ~100.3 GiB in memory at `TP=1` / ~54.9 GiB per Spark at `TP=2`)
@@ -144,13 +144,14 @@ Any exported `TF_*` or `TENSORFOLD_*` variable (including `TENSORFOLD_API_KEY`) 
 
 ## Engine Patches (`patches/engine/`)
 
-94 patches applied cleanly to TensorFold `81de26f6` during `docker build`:
+95 patches applied cleanly to TensorFold `81de26f6` during `docker build`:
 
 - **0001–0054 (`mcg` GB10 stack):** FP8 paged KV, KDA/MLA/HC kernel fusions, L2 prefetch, DFlash2 drafter + concurrency-aware cost tables, prefill `shx`/`contig_xd`/`shared_to_ey`, solo `4096`-row prompt passes, tool-call guard, `EFFORT_LINE`, and `EXTRA_EOS`.
 - **0055–0058 (`mul1` dual-path foundation):** EXL3 `mul1` (half-step bitwidths such as `2.5 bpw`), native 5/6-bit `mul1` EXL3 dense/attention/shared/`lm_head` (`exl3_linear` + `exl3_pfdense`), GPU `glm_mm_qpack`, and runtime `mcg` vs `mul1` dispatch.
 - **0059–0073 (`TP=1` `mul1` decode & prefill stack):** Vectorized `wc10` + 4×2 FWHT `pfdense`, FP8 Tensor Core (`QMMA.16832`) `pfdense` / `gu` / `mla`, `down_k5_m2_atomic` L2 tiling, `rerank128` + batched MLA, KDA multi-round deferred journal, and calibrated `TP=1` `mul1` DFlash2 cost tables.
 - **0074–0093 (`TP=2` `mul1` & `4bpw` stack):** `TP=2` `mla32` FP8-TC prefill, Exact-MC RoCE sampler + Q4 DFlash2 + `rerank128`, calibrated `TP=2` `mul1` cost tables + `global_lambda`, `pair4096` zero-copy BF16 partials, sharded native-EXL3 dense/`lm_head`, large-tile `pfd_fp8_256` + interleaved `down_k5_m1_fp8`, fused `keep_and_block` + post-verify RoCE control IPC, fused HC/KDA QKV decode, and `mul1` `K2=8` (`4bpw`) kernels.
-- **0094 (TP=2 overlap correctness):** MLA early pieces defer `absorb_q`; after the tail completes `q_b`, one full-range absorb produces valid queries. Fixes tool-call failures and runaway generations while keeping dense, shared-expert, KDA and the other MLA overlap work enabled (issue #3). `scripts/tests/pieced_overlap_live.py` is the live forced/automatic tool-call regression.
+- **0094 (`TP=2` overlap correctness):** MLA early pieces defer `absorb_q`; after the tail completes `q_b`, one full-range absorb produces valid queries. Fixes tool-call failures and 145–191 token prompt corruption while keeping dense, shared-expert, KDA and the other MLA overlap work enabled (issues #3, #6). `scripts/tests/pieced_overlap_live.py` is the live forced/automatic tool-call regression.
+- **0095 (`TP=2` pieced BF16-partial deadlock fix):** `useBf16Part` now decides BF16-vs-fp32 partial exchange on the smallest rank share (`n / world`) instead of the calling rank's own share, fixing the deterministic 127-row piece NCCL/RoCE deadlock where rank 0 (64 rows) chose BF16 and rank 1 (63 rows) chose fp32 (issue #5).
 
 ## Logs & Troubleshooting
 
