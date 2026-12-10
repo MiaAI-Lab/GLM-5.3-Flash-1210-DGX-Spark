@@ -120,10 +120,16 @@ NFS_SERVER1="${NFS_SERVER1:-}"; NFS_SERVER2="${NFS_SERVER2:-}"; NFS_SERVER3="${N
 #                         (and DFLASH2_DIR) to the worker's address on the link; ./start.sh checks the export and says
 #                         what to add when it is missing.
 #   WORKER_WEIGHTS=check  refuse a start unless the worker already has them (nothing is copied or mounted).
-WORKER_WEIGHTS="${WORKER_WEIGHTS:-rsync}"
+if [[ "${GLM_TP2:-0}" == 1 ]]; then
+  WORKER_WEIGHTS="${WORKER_WEIGHTS:-nfs}"
+  NFS_MODEL_VOLUME="${NFS_MODEL_VOLUME:-glm53-tp2-model}"
+  NFS_DFLASH2_VOLUME="${NFS_DFLASH2_VOLUME:-glm53-tp2-dflash2}"
+else
+  WORKER_WEIGHTS="${WORKER_WEIGHTS:-rsync}"
+  NFS_MODEL_VOLUME="${NFS_MODEL_VOLUME:-glm53-model}"      # the worker's Docker NFS volume for the checkpoint
+  NFS_DFLASH2_VOLUME="${NFS_DFLASH2_VOLUME:-glm53-dflash2}"
+fi
 NFS_SERVER="${NFS_SERVER:-}"                     # this Spark's address on the link as the worker reaches it (auto: FABRIC_SELF)
-NFS_MODEL_VOLUME="${NFS_MODEL_VOLUME:-glm53-model}"      # the worker's Docker NFS volume for the checkpoint
-NFS_DFLASH2_VOLUME="${NFS_DFLASH2_VOLUME:-glm53-dflash2}"
 NFS_OPTS="${NFS_OPTS:-nfsvers=4.2,ro,nconnect=8,rsize=1048576,wsize=1048576,hard,timeo=600}"
 DATA_DIR="${DATA_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/glm53-single-spark}"
 MODEL_SOURCE="${MODEL_SOURCE:-download}"

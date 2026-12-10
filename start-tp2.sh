@@ -22,21 +22,18 @@ esac
 
 REPO_ROOT=$(cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd -P)
 
-# TP=2 defaults (exported so they take precedence over TP=1-oriented entries in scripts/local.sh,
-# while still respecting any value the caller explicitly exported in their environment).
+# Enable TP=2 mode (and TP=2 NFS defaults in scripts/config.sh) without overriding
+# user settings in scripts/local.sh, .env, or exported environment variables.
 export TP=2
-export WORKER_WEIGHTS="${WORKER_WEIGHTS:-nfs}"
-export NFS_MODEL_VOLUME="${NFS_MODEL_VOLUME:-glm53-tp2-model}"
-export NFS_DFLASH2_VOLUME="${NFS_DFLASH2_VOLUME:-glm53-tp2-dflash2}"
-export CONTEXT="${CONTEXT:-auto}"
-export MEMORY_RESERVE_GIB="${MEMORY_RESERVE_GIB:-6.5}"
-export NFS_DOCKER="${NFS_DOCKER:-auto}"                 # auto | 1 | 0
-export NFS_DOCKER_IMAGE="${NFS_DOCKER_IMAGE:-glm53-nfsd:local}"
-export NFS_DOCKER_CONTAINER="${NFS_DOCKER_CONTAINER:-glm53-tp2-nfs}"
+export GLM_TP2=1
 
-# Load config + node helpers to resolve WORKER, MODEL_DIR, DFLASH2_DIR, and fabric link.
+# Load config + node helpers (precedence: exported env > scripts/local.sh > .env > config.sh defaults).
 # shellcheck source=scripts/prepare.sh
 source "$REPO_ROOT/scripts/prepare.sh"
+
+NFS_DOCKER="${NFS_DOCKER:-auto}"                 # auto | 1 | 0
+NFS_DOCKER_IMAGE="${NFS_DOCKER_IMAGE:-glm53-nfsd:local}"
+NFS_DOCKER_CONTAINER="${NFS_DOCKER_CONTAINER:-glm53-tp2-nfs}"
 
 ensure_nfs_export() {
   [[ "$WORKER_WEIGHTS" == nfs ]] || return 0

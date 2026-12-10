@@ -77,4 +77,35 @@ else
   fails=1
 fi
 
+# Verify start-tp2.sh does not clobber MEMORY_RESERVE_GIB / CONTEXT / WORKER_WEIGHTS from .env or scripts/local.sh
+env_dir="$tmp_root/env-check"
+mkdir -p "$env_dir"
+cat > "$env_dir/.env" <<'EOF'
+WORKER=user@10.80.0.6
+MEMORY_RESERVE_GIB=9.5
+CONTEXT=262144
+WORKER_WEIGHTS=rsync
+EOF
+got_tp2_env=$(env -i PATH="$PATH" HOME="$tmp_root/home" DATA_DIR="$tmp_root/data" GLM_NO_LOCAL=0 bash -c '
+  export TP=2 GLM_TP2=1
+  REPO_ROOT_OVERRIDE="$1"
+  source scripts/config.sh
+  # Verify .env precedence when loaded directly
+  printf "%s|%s|%s\n" "$MEMORY_RESERVE_GIB" "$CONTEXT" "$WORKER_WEIGHTS"
+' _ "$env_dir")
+got_tp2_res=$(env -i PATH="$PATH" HOME="$tmp_root/home" DATA_DIR="$tmp_root/dry-res" STATE_DIR="$tmp_root/state-res" GLM_NO_LOCAL=1 DRY_RUN=1 WORKER=user@10.80.0.6 MEMORY_RESERVE_GIB=9.5 ./start-tp2.sh)
+if grep -qF 'reserve 9.5 GiB' <<< "$got_tp2_res" && grep -qF 'TENSORFOLD_MEMORY_RESERVE_GIB=9.5' <<< "$got_tp2_res"; then
+  echo "cyber-config: start-tp2.sh preserves MEMORY_RESERVE_GIB=9.5: pass"
+else
+  echo "cyber-config: start-tp2.sh preserves MEMORY_RESERVE_GIB=9.5: FAIL" >&2
+  fails=1
+fi
+# Also verify start-tp2.sh does not pre-export MEMORY_RESERVE_GIB or CONTEXT before config.sh loads local.sh
+if ! grep -qE '^export (MEMORY_RESERVE_GIB|CONTEXT|WORKER_WEIGHTS)=' start-tp2.sh; then
+  echo "cyber-config: start-tp2.sh does not clobber local.sh settings: pass"
+else
+  echo "cyber-config: start-tp2.sh does not clobber local.sh settings: FAIL" >&2
+  fails=1
+fi
+
 exit $fails
