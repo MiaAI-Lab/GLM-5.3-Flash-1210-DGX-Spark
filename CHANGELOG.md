@@ -1,5 +1,18 @@
 # Changelog
 
+- **2026-12-10 (fix)** -- Engine patch `0094`: TP=2 prefill deadlocked both GPUs on any prefill piece of
+  exactly 127 rows (issue #5). `useBf16Part` chose a piece's BF16-vs-fp32 partial-exchange path from the
+  calling rank's own row share (`canGlueZeroCopy` needs >= 64 rows), and `rank_scatter.share` gives the
+  first `n % world` ranks one extra row, so a 127-row piece splitting 64/63 put rank 0 on the BF16
+  zero-copy path and rank 1 on fp32; the mismatched NCCL send/recv (different datatype and byte count)
+  never completed and both ranks spin-waited (~96% util, ~10 W) until the containers were stopped. The
+  path is now decided on the smallest share any rank gets (`n / world`), so the collective is unanimous;
+  BF16 is kept for every piece whose shares are both >= 64 and only the uneven 127-row piece falls back
+  to fp32. Verified live on 2x DGX Spark (GB10, 2.5bpw, `TF_GLM_PIECED_OVERLAP=0`, image
+  `tensorfold-glm53-spark:339f6c1ca03e`): prompt_tokens 127/255/383/639 (each yields a 127-row piece) and
+  a concurrent 255+191 pair all return in < 0.5 s; the 126/128/137/384/511 controls and the issue #6
+  145-191 dead-zone (fixed by `TF_GLM_PIECED_OVERLAP=0`) stay clean; issue #3 acceptance 4/4.
+
 - **2026-11-21** -- `L2PF` defaults to `1` and is always passed to the ranks: on TensorFold 1.3.0 an unset
   `TF_GLM_L2PF` means on for a GB10 (`cuda_l2pf.zig`), so every 1.3.0 start already prefetched and `L2PF=0` could not
   turn it off (`TF_GLM_L2PF` is recipe-managed, so exporting it did not help either). Serving is unchanged at the
