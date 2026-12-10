@@ -1,5 +1,15 @@
 # Changelog
 
+- **2026-12-10 (fixes)** -- Engine patch `0094`: TP=2 pieced overlap no longer corrupts MLA queries at
+  the 128-row piece boundary (issue #3). The released path runs `absorb_q` separately for piece 0 and
+  the tail; those ranges make forced tool calls fail the reply grammar, automatic tool calls emit
+  repeated `!` tokens, and valid prompts can run to the output limit. Early MLA overlap now prepares
+  the other products without absorbing, then `bodyFrom` runs one full-range `absorb_q` after the tail
+  completes `q_b`. Dense, shared-expert, KDA and the other MLA overlap work stay enabled, and
+  `TF_GLM_PIECED_OVERLAP=0` is no longer needed. Live regression:
+  `python3 scripts/tests/pieced_overlap_live.py --model <served-name>` checks forced and automatic
+  `multiply(17,19)` calls directly against the server.
+
 - **2026-11-21** -- `L2PF` defaults to `1` and is always passed to the ranks: on TensorFold 1.3.0 an unset
   `TF_GLM_L2PF` means on for a GB10 (`cuda_l2pf.zig`), so every 1.3.0 start already prefetched and `L2PF=0` could not
   turn it off (`TF_GLM_L2PF` is recipe-managed, so exporting it did not help either). Serving is unchanged at the
