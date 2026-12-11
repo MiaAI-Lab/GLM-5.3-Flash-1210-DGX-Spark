@@ -1,5 +1,20 @@
 # Changelog
 
+- **2026-12-11 (fix)** -- Engine patch `0097`: TP=2 could stop both ranks with `BadChunk` on a prompt step of
+  2,050-2,303 rows (issue #10). Beside the prompt-pair twin, the prompt buffers hold 4,096 rows, so
+  `prompt_solo.at` could choose a 4,096-row solo step that `pairedRows` had declined (its tail split needs at least
+  `prefill_rows + 256` = 2,304 rows). Every rank sends a step over 2,048 rows to `prompt_pair.prefill`, where
+  `tailPairRa` returns null, `ra` falls back to 4,096, and `len <= start + ra` raises `BadChunk` before any GPU
+  work; the follower's error then stops the pair. In chat traffic this needs a resumed tail of that size with no
+  prompt-cache mark at `start + 2048` (the endpoint mark normally refuses the solo step). A raw `/v1/completions`
+  prompt carries no marks, so one prompt of 2,050-2,303 token ids triggers it on an idle pair. `prompt_solo.at` now
+  returns false whenever a twin exists: every wide step beside the twin comes from `pairedRows`, and a step it
+  declines runs as 2,048 rows plus the rest. Servers without a twin (`TP=1`, solo passes) are unchanged. Host test:
+  `zig build test-glm-prompt-pair-host`. Verified live on 2x DGX Spark (TP=2, 2.5bpw, ROCE on, DFlash2): on
+  `tensorfold-glm53-spark:800fdb3bfbd2` a 2,200-id prompt stopped both ranks with `BadChunk`; on
+  `tensorfold-glm53-spark:b55c79a17e15` (this patch on `ccfc2be`) prompts of 2,049, 2,050, 2,051, 2,176, 2,200, 2,227,
+  2,302, 2,303 and 2,304 ids all complete, and `scripts/tests/pieced_overlap_live.py` passes.
+
 - **2026-12-11 (fix)** -- Engine patch `0096`: TP=2 paired prefill (`pair4096` / `tailPairRa` / `takesTwo`)
   now checks prompt-cache marks across the full paired span `(start, start + ra + rb)` instead of only chunk `a`
   `(start, start + ra]`. Previously, marks landing inside chunk `b` (for example, `2048` on a 2502-token prompt
