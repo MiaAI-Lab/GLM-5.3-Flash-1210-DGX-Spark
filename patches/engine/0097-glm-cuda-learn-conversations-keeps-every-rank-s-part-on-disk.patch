@@ -1,0 +1,1252 @@
+diff --git a/docs/api.md b/docs/api.md
+index e5cd190..bd7c487 100644
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -1355,7 +1355,9 @@ store for each model and build. That store takes the place of `--learn`'s store
+ with the flag neither reads nor writes the prefix files a plain `--learn` server keeps, and they stay on disk until the
+ cap below needs their room. After a restart, a crash or an eviction from RAM, the next turn reads the latest state back
+ instead of reading the conversation again from its first token. Qwen3.8-27B, Nemotron, Flash Next and GLM-5.3-Flash on
+-one Mac, and Nemotron, the Qwen3.5 hybrids and Flash Next on CUDA, keep them; other engines refuse the flag at startup.
++one Mac, and Nemotron, the Qwen3.5 hybrids, Flash Next on one rank and GLM-5.3-Flash on CUDA keep them; other engines
++refuse the flag at startup. GLM-5.3-Flash on CUDA across ranks writes every rank's part to rank 0's disk, so a state is
++read back on every rank or on none; it takes neither \`--spill-gib\` nor \`--checkpoint-slots\`.
+ 
+ The engine stages an owned copy between rounds, and an I/O thread writes and fsyncs it. Staging has a 1 GiB byte permit
+ and at most eight jobs. Qwen3.8-27B widens the permit to one whole state at its `--context`, with none of its rows on
+diff --git a/zig/src/families/glm/cuda.zig b/zig/src/families/glm/cuda.zig
+index af9ca68..9ab1ac9 100644
+--- a/zig/src/families/glm/cuda.zig
++++ b/zig/src/families/glm/cuda.zig
+@@ -44,6 +44,8 @@ pub const lanes = @import("cuda_lanes.zig");
+ pub const lane_costs = @import("cuda_lane_costs.zig");
+ pub const native = @import("cuda_native.zig");
+ pub const snapshots = @import("cuda_snapshots.zig");
++pub const disk_image = @import("cuda_disk_image.zig");
++pub const disk_ranks = @import("cuda_disk_ranks.zig");
+ pub const kv_host = @import("cuda_kv_host.zig");
+ pub const pdl = @import("cuda_pdl.zig");
+ 
+@@ -78,6 +80,7 @@ test {
+     _ = @import("cuda_request_starts_test.zig");
+     _ = @import("dflash_load.zig");
+     _ = prompt_solo;
++    _ = @import("cuda_disk_image.zig");
+     _ = @import("cuda_l2pf.zig");
+     _ = prompt_pair;
+     _ = experts;
+diff --git a/zig/src/families/glm/cuda_disk_image.zig b/zig/src/families/glm/cuda_disk_image.zig
+new file mode 100644
+index 0000000..3e56d90
+--- /dev/null
++++ b/zig/src/families/glm/cuda_disk_image.zig
+@@ -0,0 +1,227 @@
++//! A GLM kept state's disk image on one rank: its parts at a position, and where each image byte sits in its lease.
++const std = @import("std");
++const cuda = @import("cuda");
++const st_mod = @import("cuda_state.zig");
++const sparse = @import("cuda_sparse.zig");
++const layout = @import("cuda_snapshot_layout.zig");
++const pages = @import("cuda_snapshot_pages.zig");
++const State = st_mod.State;
++
++/// One part of the image, as the rows store takes it: `row` bytes for each `per` tokens from position 0, or the
++/// state's own (row 0).
++pub const Part = struct { bytes: u64, row: u32 = 0, per: u32 = 1 };
++
++/// `len` image bytes from `img`: the words, `lease` bytes into the state's lease, or zeros the lease does not hold.
++pub const Seg = struct { img: u64, len: u64, from: union(enum) { words, lease: u64, zeros } };
++
++/// The image's first bytes: the format, the position, the head's rows, both ring bases, the KDA parity, the cuts below.
++pub const Words = struct {
++    at: u64,
++    mtp_len: u64,
++    base: u64,
++    mtp_base: u64,
++    cur: u64,
++    below: u64,
++
++    pub const bytes: u64 = 56;
++    const format: u64 = 1;
++
++    pub fn encode(w: Words) [7]u64 {
++        return .{ format, w.at, w.mtp_len, w.base, w.mtp_base, w.cur, w.below };
++    }
++
++    /// Words read back: refused unless the format is this one and the state stands at `at`.
++    pub fn decode(x: [7]u64, at: u32) !Words {
++        if (x[0] != format or x[1] != at) return error.DiskWords;
++        return .{ .at = x[1], .mtp_len = x[2], .base = x[3], .mtp_base = x[4], .cur = x[5], .below = x[6] };
++    }
++};
++
++/// What a rank's kept state holds, read from the engine's sequence layout (its addresses are not used past here).
++pub const Shape = struct {
++    prefix: u64, // the sequence's own fields before its caches: KDA conv and states, a window's saved rows
++    tail: u64, // its fields after them: the head's position and first-draft row
++    layers: u32, // DSA layers, whose rows are shared by position
++    latent: u32, // a latent row's bytes
++    scales: u32, // a scale row's bytes (0: bf16 latent codes, no scales)
++    ring_rows: u32,
++    ring_row: u32,
++    pk_rows: u32,
++    pooled_row: u32,
++    capacity: u32,
++    head: bool, // the MTP head's caches are kept (drafting)
++
++    /// This rank's shape, from the bound sequence's layout: one cache form, and no kept live half.
++    pub fn of(e: anytype) !Shape {
++        if (layout.liveHalfEnabled()) return error.LiveHalfKept; // the plan's half moves between states; refused whole
++        const st = &e.cur.st;
++        const c = &e.c;
++        if (st.rings.len == 0) return error.SnapshotShape;
++        const base = st.arena.buf.ptr;
++        const first = if (st.table != 0) st.rings[0] else if (st.caches.len > 0) st.caches[0].lc else st.mtp_caches.lc;
++        const end = if (st.table != 0) st.table else base + st.arena.buf.len;
++        if (first < base or st.mtp_pos_dev < first or end < st.mtp_pos_dev) return error.SnapshotShape;
++        if (st.caches.len == 0) return error.SnapshotShape;
++        const ls = st.caches[0].ls;
++        const pk = st.caches[0].pk_rows;
++        for (st.caches) |x| if ((x.ls == 0) != (ls == 0) or x.pk_rows != pk) return error.SnapshotShape; // one cache form
++        if (e.mtp and ((st.mtp_caches.ls == 0) != (ls == 0) or st.mtp_caches.pk_rows != pk)) return error.SnapshotShape;
++        return .{
++            .prefix = first - base,
++            .tail = end - st.mtp_pos_dev,
++            .layers = @intCast(st.caches.len),
++            .latent = @intCast(@as(usize, c.kv_lora) * @as(usize, if (ls == 0) 2 else 1)),
++            .scales = if (ls == 0) 0 else @sizeOf(f32),
++            .ring_rows = @intCast(st.ring_rows),
++            .ring_row = @intCast(st.ring_row),
++            .pk_rows = @intCast(pk),
++            .pooled_row = @intCast(@as(usize, c.i_dim) * 2),
++            .capacity = @intCast(e.capacity),
++            .head = e.mtp,
++        };
++    }
++
++    /// Rows the image keeps of the head's caches at `at`: a verify window past it, as the cache charges a state.
++    pub fn headRows(sh: Shape, at: u32) u32 {
++        return @min(sh.capacity, at +% st_mod.window_rows);
++    }
++};
++
++/// One cache's parts in the lease's order, for `n` rows: latent, scales, the two index rings, the pooled keys.
++fn cache(sh: Shape, n: u64) [5]u64 {
++    return .{
++        n * sh.latent,
++        if (sh.scales != 0) n * sh.scales else 0,
++        @min(n, sh.ring_rows) * sh.ring_row,
++        @min(n, sh.ring_rows) * sh.ring_row,
++        @min(n / sparse.pool + 2, sh.pk_rows) * sh.pooled_row,
++    };
++}
++
++/// The image at `at` (a chunk start): the words, the prefix, each DSA layer's rows, the head's caches, the tail.
++pub fn parts(sh: Shape, at: u32, out: *std.ArrayList(Part), a: std.mem.Allocator) !void {
++    if (at == 0 or at > sh.capacity) return error.SnapshotShape;
++    try out.append(a, .{ .bytes = Words.bytes });
++    try out.append(a, .{ .bytes = sh.prefix });
++    const pooled: u64 = at / sparse.pool;
++    for (0..sh.layers) |_| {
++        const c = cache(sh, at);
++        try out.append(a, .{ .bytes = c[0], .row = sh.latent });
++        if (sh.scales != 0) try out.append(a, .{ .bytes = c[1], .row = sh.scales });
++        try out.appendSlice(a, &.{ .{ .bytes = c[2] }, .{ .bytes = c[3] } });
++        // whole pools are rows by position; the pool past them and the spare row stay the state's own
++        try out.appendSlice(a, &.{ .{ .bytes = pooled * sh.pooled_row, .row = sh.pooled_row, .per = sparse.pool }, .{ .bytes = c[4] - pooled * sh.pooled_row } });
++    }
++    if (sh.head) for (cache(sh, sh.headRows(at))) |n| if (n > 0) try out.append(a, .{ .bytes = n });
++    try out.append(a, .{ .bytes = sh.tail });
++}
++
++/// The image bytes after the words that sit in the lease as in the image: the prefix and every DSA layer's parts.
++pub fn front(sh: Shape, at: u32) u64 {
++    var n: u64 = sh.prefix;
++    for (0..sh.layers) |_| for (cache(sh, at)) |x| {
++        n += x;
++    };
++    return n;
++}
++
++/// The image's segments in order for a state at `at` whose head holds `mtp_len` rows (0 without a head).
++pub fn segments(sh: Shape, at: u32, mtp_len: u64, out: *std.ArrayList(Seg), a: std.mem.Allocator) !void {
++    if (sh.head and mtp_len > sh.headRows(at)) return error.SnapshotShape;
++    var img: u64 = Words.bytes;
++    var lease: u64 = 0;
++    try out.append(a, .{ .img = 0, .len = Words.bytes, .from = .words });
++    const f = front(sh, at);
++    try out.append(a, .{ .img = img, .len = f, .from = .{ .lease = 0 } });
++    img += f;
++    lease += f;
++    if (sh.head) for (cache(sh, sh.headRows(at)), cache(sh, mtp_len)) |full, held| {
++        if (held > 0) try out.append(a, .{ .img = img, .len = held, .from = .{ .lease = lease } });
++        if (full > held) try out.append(a, .{ .img = img + held, .len = full - held, .from = .zeros });
++        img += full;
++        lease += held;
++    };
++    if (sh.tail > 0) try out.append(a, .{ .img = img, .len = sh.tail, .from = .{ .lease = lease } });
++}
++
++/// The lease bytes of a state at `at` whose head holds `mtp_len` rows (the layout's plan length for it).
++pub fn leaseBytes(sh: Shape, at: u32, mtp_len: u64) u64 {
++    var n: u64 = sh.prefix + sh.tail;
++    for (0..sh.layers) |_| for (cache(sh, at)) |x| {
++        n += x;
++    };
++    if (sh.head) for (cache(sh, mtp_len)) |x| {
++        n += x;
++    };
++    return n;
++}
++
++/// Rank 0's image bytes at `at` (its head counted at a verify window past `at`).
++pub fn imageBytes(sh: Shape, at: u32) u64 {
++    var n: u64 = Words.bytes + front(sh, at) + sh.tail;
++    if (sh.head) for (cache(sh, sh.headRows(at))) |x| {
++        n += x;
++    };
++    return n;
++}
++
++/// Rank 0's image bytes at `at` (its head counted at a verify window past `at`).
++pub const Piece = struct { rank: u32, off: u64, len: u64, shared: bool };
++
++/// The store's image at `at`: rank 0's, then each other rank's prefix (rank 0's bytes stand for all the rest).
++pub fn storeParts(sh: Shape, prefixes: []const u64, at: u32, out: *std.ArrayList(Part), a: std.mem.Allocator) !void {
++    try parts(sh, at, out, a);
++    for (prefixes[1..]) |p| try out.append(a, .{ .bytes = p });
++}
++
++/// Store image bytes [off, off + len) split by rank: rank 0's image, then rank r's prefix after its words.
++pub fn route(sh: Shape, prefixes: []const u64, at: u32, off: u64, len: u64, out: *std.ArrayList(Piece), a: std.mem.Allocator) !void {
++    const own = Words.bytes + sh.prefix; // rank 0's bytes no other rank holds
++    var start: u64 = 0; // the section's first store byte
++    for (prefixes, 0..) |p, r| {
++        const size = if (r == 0) imageBytes(sh, at) else p;
++        defer start += size;
++        const lo = @max(off, start);
++        const hi = @min(off + len, start + size);
++        if (lo >= hi) continue;
++        if (r > 0) {
++            try out.append(a, .{ .rank = @intCast(r), .off = Words.bytes + lo - start, .len = hi - lo, .shared = false });
++            continue;
++        }
++        if (lo < own) try out.append(a, .{ .rank = 0, .off = lo, .len = @min(hi, own) - lo, .shared = false });
++        if (hi > own) try out.append(a, .{ .rank = 0, .off = @max(lo, own), .len = hi - @max(lo, own), .shared = true });
++    }
++    if (off + len > start) return error.SnapshotShape;
++}
++
++/// Copies between `host` and image bytes [off, off + host.len) of a lease: out (lease to host) or in.
++pub const Copy = struct {
++    d: *const cuda.Driver,
++    pool: *const pages.Pool,
++    stream: cuda.Stream,
++    lease: *const pages.Lease,
++    segs: []const Seg,
++    words: *[7]u64,
++
++    pub fn run(c: Copy, off: u64, host: []u8, out: bool) !void {
++        const end = off + host.len;
++        for (c.segs) |s| {
++            const lo = @max(off, s.img);
++            const hi = @min(end, s.img + s.len);
++            if (lo >= hi) continue;
++            const h = host[@intCast(lo - off)..][0..@intCast(hi - lo)];
++            switch (s.from) {
++                .words => {
++                    const w = std.mem.asBytes(c.words)[@intCast(lo - s.img)..][0..h.len];
++                    if (out) @memcpy(h, w) else @memcpy(w, h);
++                },
++                .zeros => if (out) @memset(h, 0),
++                .lease => |at| try c.pool.stage(c.stream, c.lease, @intCast(at + (lo - s.img)), h, out),
++            }
++        }
++    }
++};
++
++test {
++    _ = @import("cuda_disk_image_test.zig");
++}
+diff --git a/zig/src/families/glm/cuda_disk_image_test.zig b/zig/src/families/glm/cuda_disk_image_test.zig
+new file mode 100644
+index 0000000..6842356
+--- /dev/null
++++ b/zig/src/families/glm/cuda_disk_image_test.zig
+@@ -0,0 +1,339 @@
++//! GLM's disk image on a driver whose device memory is host memory: sizes against the snapshot plan, a round trip.
++const std = @import("std");
++const cuda = @import("cuda");
++const weights = @import("cuda_weights.zig");
++const shard = @import("cuda_shard.zig");
++const image = @import("cuda_disk_image.zig");
++const layout = @import("cuda_snapshot_layout.zig");
++const pages = @import("cuda_snapshot_pages.zig");
++const snapshots = @import("cuda_snapshots.zig");
++const State = @import("cuda_state.zig").State;
++const expect = std.testing.expect;
++const expectEqual = std.testing.expectEqual;
++const expectError = std.testing.expectError;
++
++/// Device addresses are host addresses: allocations from the page allocator, copies and fills as memcpy and memset.
++const H = struct {
++    var held: [16]struct { ptr: u64 = 0, len: usize = 0 } = @splat(.{});
++    fn bytes(p: u64, n: usize) []u8 {
++        return @as([*]u8, @ptrFromInt(p))[0..n];
++    }
++    fn alloc(out: *u64, n: usize) callconv(.c) cuda.abi.Result {
++        const m = std.heap.page_allocator.alloc(u8, n) catch return 2;
++        for (&held) |*h| if (h.ptr == 0) {
++            h.* = .{ .ptr = @intFromPtr(m.ptr), .len = n };
++            out.* = h.ptr;
++            return 0;
++        };
++        std.heap.page_allocator.free(m);
++        return 2;
++    }
++    fn free(p: u64) callconv(.c) cuda.abi.Result {
++        for (&held) |*h| if (h.ptr == p) {
++            std.heap.page_allocator.free(bytes(h.ptr, h.len));
++            h.* = .{};
++            return 0;
++        };
++        return 1;
++    }
++    fn set(p: u64, v: u8, n: usize) callconv(.c) cuda.abi.Result {
++        @memset(bytes(p, n), v);
++        return 0;
++    }
++    fn setAsync(p: u64, v: u8, n: usize, _: cuda.abi.Stream) callconv(.c) cuda.abi.Result {
++        return set(p, v, n);
++    }
++    fn dtod(dst: u64, src: u64, n: usize, _: cuda.abi.Stream) callconv(.c) cuda.abi.Result {
++        @memcpy(bytes(dst, n), bytes(src, n));
++        return 0;
++    }
++    fn dtoh(dst: ?*anyopaque, src: u64, n: usize) callconv(.c) cuda.abi.Result {
++        @memcpy(@as([*]u8, @ptrCast(dst.?))[0..n], bytes(src, n));
++        return 0;
++    }
++    fn htod(dst: u64, src: ?*const anyopaque, n: usize) callconv(.c) cuda.abi.Result {
++        @memcpy(bytes(dst, n), @as([*]const u8, @ptrCast(src.?))[0..n]);
++        return 0;
++    }
++    fn wait(_: cuda.abi.Stream) callconv(.c) cuda.abi.Result {
++        return 0;
++    }
++    fn hostAlloc(out: *?*anyopaque, n: usize, _: c_uint) callconv(.c) cuda.abi.Result {
++        const m = std.heap.page_allocator.alignedAlloc(u8, std.mem.Alignment.fromByteUnits(64), n) catch return 2;
++        for (&held) |*h| if (h.ptr == 0) {
++            h.* = .{ .ptr = @intFromPtr(m.ptr), .len = n };
++            out.* = m.ptr;
++            return 0;
++        };
++        std.heap.page_allocator.free(m);
++        return 2;
++    }
++    fn hostFree(p: ?*anyopaque) callconv(.c) cuda.abi.Result {
++        return free(@intFromPtr(p.?));
++    }
++    fn toHost(dst: ?*anyopaque, src: u64, n: usize, _: cuda.abi.Stream) callconv(.c) cuda.abi.Result {
++        return dtoh(dst, src, n);
++    }
++    fn fromHost(dst: u64, src: ?*const anyopaque, n: usize, _: cuda.abi.Stream) callconv(.c) cuda.abi.Result {
++        return htod(dst, src, n);
++    }
++    fn driver() cuda.Driver {
++        var d: cuda.Driver = undefined;
++        d.api.cuMemAlloc_v2 = alloc;
++        d.api.cuMemFree_v2 = free;
++        d.api.cuMemsetD8_v2 = set;
++        d.api.cuMemsetD8Async = setAsync;
++        d.api.cuMemcpyDtoDAsync_v2 = dtod;
++        d.api.cuMemcpyDtoH_v2 = dtoh;
++        d.api.cuMemcpyHtoD_v2 = htod;
++        d.api.cuStreamSynchronize = wait;
++        d.api.cuMemHostAlloc = hostAlloc;
++        d.api.cuMemFreeHost = hostFree;
++        d.api.cuMemcpyDtoHAsync_v2 = toHost;
++        d.api.cuMemcpyHtoDAsync_v2 = fromHost;
++        return d;
++    }
++};
++
++/// TP=2 rank 0's shapes on KDA, DSA, KDA, DSA layers.
++const Model = struct {
++    layers: [4]weights.Layer,
++    w: weights.Weights,
++
++    fn init(m: *Model) !void {
++        for (&m.layers, [_]bool{ false, true, false, true }) |*l, mla| l.mixer = if (mla) .{ .mla = undefined } else .{ .kda = undefined };
++        m.w = undefined;
++        m.w.gpa = std.testing.allocator;
++        m.w.config = .{};
++        m.w.share = try shard.Share.of(&m.w.config, 0, 2);
++        m.w.layers = &m.layers;
++    }
++};
++
++const capacity = @import("cuda_state.zig").index_ring + 2048; // past the index rings, so a state at the end holds a full ring
++
++test "GLM disk image: the lease bytes the image counts are the snapshot plan's, at each position and head length" {
++    var m: Model = undefined;
++    try m.init();
++    var d = H.driver();
++    for ([_]bool{ false, true }) |kv8| {
++        var st = try State.initFormat(std.testing.allocator, &d, &m.w, capacity, kv8);
++        defer st.deinit();
++        for ([_]bool{ false, true }) |head| {
++            const eng = .{ .cur = .{ .st = st }, .c = m.w.config, .capacity = capacity, .mtp = head };
++            const sh = try image.Shape.of(&eng);
++            for ([_]u32{ 2048, 4096, 6144 }) |at| {
++                for ([_]u64{ 0, at - 1, at }) |mtp| {
++                    const plan = try layout.Plan.init(&st, &m.w.config, at, if (head) mtp else null, 0);
++                    try expectEqual(@as(u64, plan.len), image.leaseBytes(sh, at, if (head) mtp else 0)); // the lease is the plan's parts, back to back
++                }
++            }
++        }
++    }
++}
++
++test "GLM disk image: the store's rows are by position from 0 in whole blocks; rings, pools in progress and the head are its own" {
++    var m: Model = undefined;
++    try m.init();
++    var d = H.driver();
++    var st = try State.initFormat(std.testing.allocator, &d, &m.w, capacity, true);
++    defer st.deinit();
++    const eng = .{ .cur = .{ .st = st }, .c = m.w.config, .capacity = capacity, .mtp = true };
++    const sh = try image.Shape.of(&eng);
++    const a = std.testing.allocator;
++    var list: std.ArrayList(image.Part) = .empty;
++    defer list.deinit(a);
++    var segs: std.ArrayList(image.Seg) = .empty;
++    defer segs.deinit(a);
++    const at: u32 = 6144;
++    try image.parts(sh, at, &list, a);
++    try image.segments(sh, at, at, &segs, a);
++    var total: u64 = 0;
++    var rows: usize = 0;
++    for (list.items) |p| {
++        total += p.bytes;
++        if (p.row == 0) continue;
++        rows += 1;
++        try expect(256 % p.per == 0);
++        try expectEqual(@as(u64, at / p.per) * p.row, p.bytes); // a pooled part counts the whole pools alone
++    }
++    try expectEqual(@as(usize, 3 * 2), rows); // each DSA layer's latent rows, scales and whole pools (fp8: scales, too)
++    const last = segs.items[segs.items.len - 1];
++    try expectEqual(total, last.img + last.len);
++    try expectError(error.SnapshotShape, image.segments(sh, at, sh.headRows(at) + 1, &segs, a));
++}
++
++test "GLM disk image: a kept state's image read out of its lease restores every planned byte into another sequence" {
++    var m: Model = undefined;
++    try m.init();
++    var d = H.driver();
++    const a = std.testing.allocator;
++    const c = &m.w.config;
++    var st = try State.initFormat(a, &d, &m.w, capacity, false);
++    defer st.deinit();
++    for (H.bytes(st.arena.buf.ptr, st.arena.buf.len), 0..) |*b, i| b.* = @truncate(i *% 31 +% 7);
++    var pool = try pages.Pool.init(a, &d, 64 << 20, false);
++    defer pool.deinit();
++    const stream: cuda.Stream = .{ .d = &d, .handle = null };
++    const at: u32 = 2048;
++    const mtp: u64 = at - 1; // a head one row behind: its last image row is not in the lease
++    const eng = .{ .cur = .{ .st = st }, .c = m.w.config, .capacity = capacity, .mtp = true };
++    const sh = try image.Shape.of(&eng);
++    const plan = try layout.Plan.init(&st, c, at, mtp, 0);
++    _ = &plan;
++    var kept = try pool.take(@intCast(image.leaseBytes(sh, at, mtp)));
++    defer pool.give(&kept);
++    try pool.move(stream, &kept, &plan, true);
++    var segs: std.ArrayList(image.Seg) = .empty;
++    defer segs.deinit(a);
++    try image.segments(sh, at, mtp, &segs, a);
++    const last = segs.items[segs.items.len - 1];
++    const img = try a.alloc(u8, @intCast(last.img + last.len));
++    defer a.free(img);
++    var words = (image.Words{ .at = at, .mtp_len = mtp, .base = 0, .mtp_base = 0, .cur = 0b10, .below = 0 }).encode();
++    const out: image.Copy = .{ .d = &d, .pool = &pool, .stream = stream, .lease = &kept, .segs = segs.items, .words = &words };
++    const cut = [_]u64{ 0, 1000, image.leaseBytes(sh, at, mtp) / 2, img.len }; // the store asks for ranges, not the whole image
++    for (cut[0..3], cut[1..]) |lo, hi| try out.run(lo, img[@intCast(lo)..@intCast(hi)], true);
++    // a blank state as a disk read takes it (room for the head's whole window), filled from the image
++    var blank = try pool.take(@intCast(image.leaseBytes(sh, at, sh.headRows(at))));
++    defer pool.give(&blank);
++    var back: [7]u64 = undefined;
++    const in: image.Copy = .{ .d = &d, .pool = &pool, .stream = stream, .lease = &blank, .segs = segs.items, .words = &back };
++    try in.run(0, img, false);
++    const w = try image.Words.decode(back, at);
++    try expectEqual(mtp, w.mtp_len);
++    try expectEqual(@as(u64, 0b10), w.cur);
++    try expectError(error.DiskWords, image.Words.decode(back, at + 2048));
++    var fresh = try State.initFormat(a, &d, &m.w, capacity, false);
++    defer fresh.deinit();
++    const into = try layout.Plan.init(&fresh, c, at, w.mtp_len, 0);
++    try expectEqual(plan.len, into.len);
++    try pool.move(stream, &blank, &into, false);
++    for (plan.parts[0..plan.count], into.parts[0..into.count]) |x, y| {
++        try std.testing.expectEqualSlices(u8, H.bytes(x.live, x.len), H.bytes(y.live, y.len));
++    }
++}
++
++test "GLM disk image: the store's image is rank 0's then each other rank's prefix, and routes every byte once" {
++    var m: Model = undefined;
++    try m.init();
++    var d = H.driver();
++    const a = std.testing.allocator;
++    var st = try State.initFormat(a, &d, &m.w, capacity, true);
++    defer st.deinit();
++    const sh = image.Shape{
++        .prefix = 4096,
++        .tail = 512,
++        .layers = @intCast(st.caches.len),
++        .latent = @intCast(@as(usize, m.w.config.kv_lora) * 2),
++        .scales = 0,
++        .ring_rows = @intCast(st.ring_rows),
++        .ring_row = @intCast(st.ring_row),
++        .pk_rows = @intCast(st.caches[0].pk_rows),
++        .pooled_row = @intCast(@as(usize, m.w.config.i_dim) * 2),
++        .capacity = capacity,
++        .head = true,
++    };
++    const at: u32 = 4096;
++    const prefixes = [_]u64{ sh.prefix, sh.prefix - 4096, sh.prefix + 512 }; // TP=3: heads one by one
++    var list: std.ArrayList(image.Part) = .empty;
++    defer list.deinit(a);
++    try image.storeParts(sh, &prefixes, at, &list, a);
++    var total: u64 = 0;
++    for (list.items) |p| total += p.bytes;
++    try expectEqual(image.imageBytes(sh, at) + prefixes[1] + prefixes[2], total);
++    var pieces: std.ArrayList(image.Piece) = .empty;
++    defer pieces.deinit(a);
++    var seen: [3]u64 = .{ 0, 0, 0 };
++    var shared: u64 = 0;
++    const cuts = [_]u64{ 0, 40, image.Words.bytes + sh.prefix - 8, image.imageBytes(sh, at) + 100, total }; // ranges across the seams
++    for (cuts[0 .. cuts.len - 1], cuts[1..]) |lo, hi| {
++        pieces.clearRetainingCapacity();
++        try image.route(sh, &prefixes, at, lo, hi - lo, &pieces, a);
++        var n: u64 = 0;
++        for (pieces.items) |p| {
++            n += p.len;
++            seen[p.rank] += p.len;
++            if (p.shared) shared += p.len;
++            if (p.rank > 0) try expect(p.off >= image.Words.bytes and p.off + p.len <= image.Words.bytes + prefixes[p.rank] and !p.shared);
++            if (p.shared) try expect(p.rank == 0 and p.off >= image.Words.bytes + sh.prefix);
++        }
++        try expectEqual(hi - lo, n);
++    }
++    try expectEqual(image.imageBytes(sh, at), seen[0]);
++    try expectEqual(prefixes[1], seen[1]);
++    try expectEqual(prefixes[2], seen[2]);
++    try expectEqual(image.imageBytes(sh, at) - image.Words.bytes - sh.prefix, shared);
++    try expectError(error.SnapshotShape, image.route(sh, &prefixes, at, total - 4, 8, &pieces, a));
++}
++
++/// The fields of an engine the kept-state functions read, over a host-memory driver.
++const Fake = struct {
++    gpa: std.mem.Allocator,
++    d: *const cuda.Driver,
++    c: @import("config.zig").Config,
++    cur: struct { st: State, in_head: usize = 0 },
++    capacity: usize = capacity,
++    mtp: bool = true,
++    snaps: std.AutoHashMapUnmanaged(u64, @import("cuda_engine_types.zig").Snap) = .empty,
++    snap_pages: ?pages.Pool = null,
++    share_pages: bool = false,
++    share: shard.Share,
++    settings: @import("cuda_ranks.zig").Settings = .{},
++    stream: cuda.Stream = undefined,
++    lib: *const cuda.nccl.Library = undefined,
++    comm: cuda.nccl.Comm = null,
++    kv_stage: ?cuda.DeviceBuffer = null,
++    kv_ctx: @import("cuda_kv_shard_attn.zig").Ctx = undefined,
++};
++
++test "GLM disk image: a disk read's blank state is refused until sealed, and its seal checks the words" {
++    var m: Model = undefined;
++    try m.init();
++    var d = H.driver();
++    const a = std.testing.allocator;
++    const cap = @import("cuda_state.zig").pair4096_rows + 2048; // past the pair's rings: a base can be too far back
++    var e: Fake = .{ .gpa = a, .d = &d, .c = m.w.config, .capacity = cap, .cur = .{ .st = try State.initFormat(a, &d, &m.w, cap, false) }, .share = m.w.share, .stream = .{ .d = &d, .handle = null } };
++    defer e.cur.st.deinit();
++    e.snap_pages = try pages.Pool.init(a, &d, 256 << 20, false);
++    defer e.snap_pages.?.deinit();
++    try e.snaps.ensureTotalCapacity(a, 8);
++    defer e.snaps.deinit(a);
++    const at: u32 = 2048;
++    try snapshots.blankAs(&e, 7, at);
++    defer {
++        var s = e.snaps.get(7).?;
++        snapshots.free(&e, &s);
++    }
++    try expectError(error.StateKept, snapshots.blankAs(&e, 7, at));
++    try expectError(error.UnsealedState, snapshots.restore(&e, 7));
++    const window_rows = @import("cuda_state.zig").window_rows;
++    try expectError(error.DiskWords, snapshots.seal(&e, 7, at + window_rows + 1, .{ 0, 0 }, 0, 0)); // a head past its verify window
++    try expectError(error.DiskWords, snapshots.seal(&e, 7, at, .{ 0, 0 }, @as(u64, 1) << @intCast(e.cur.st.cur.len), 0)); // a copy bit no layer has
++    try expectError(error.DiskWords, snapshots.seal(&e, 7, at - 1, .{ at + 1, 0 }, 0, 0)); // a main ring based past the state
++    try expectError(error.DiskWords, snapshots.seal(&e, 7, at - 1, .{ 0, at }, 0, 0)); // a head ring based past its rows
++    try snapshots.seal(&e, 7, at - 1, .{ 3, 5 }, 0b01, 0);
++    const s = e.snaps.get(7).?;
++    const sh = try image.Shape.of(&e);
++    try expectEqual(image.leaseBytes(sh, at, at - 1), @as(u64, s.len));
++    try expectEqual(@as(usize, at - 1), s.mtp_len);
++    try expectEqual([2]usize{ 3, 5 }, s.bases);
++    try std.testing.expectEqualSlices(u1, &.{ 1, 0 }, s.cur);
++    try expectError(error.StateKept, snapshots.seal(&e, 7, at, .{ 0, 0 }, 0, 0));
++    const far: u32 = cap - 1024; // a state past the rings' rows
++    const back: u32 = far - @as(u32, @intCast(e.cur.st.ring_rows)); // the least base whose ring still holds its rows
++    try snapshots.blankAs(&e, 8, far);
++    defer {
++        var held = e.snaps.get(8).?;
++        snapshots.free(&e, &held);
++    }
++    try expectError(error.DiskWords, snapshots.seal(&e, 8, far, .{ back - 1, back }, 0, 0)); // a main ring too far back
++    try expectError(error.DiskWords, snapshots.seal(&e, 8, far, .{ back, back - 1 }, 0, 0)); // a head ring too far back
++    try snapshots.seal(&e, 8, far, .{ back, back }, 0, 0);
++    try snapshots.blankAs(&e, 9, far);
++    defer {
++        var held = e.snaps.get(9).?;
++        snapshots.free(&e, &held);
++    }
++    try snapshots.seal(&e, 9, 0, .{ back, 0 }, 0, 0); // no head rows yet (as without drafts): the main ring holds the state's rows
++}
+diff --git a/zig/src/families/glm/cuda_disk_ranks.zig b/zig/src/families/glm/cuda_disk_ranks.zig
+new file mode 100644
+index 0000000..e285268
+--- /dev/null
++++ b/zig/src/families/glm/cuda_disk_ranks.zig
+@@ -0,0 +1,153 @@
++//! A GLM kept state's disk image across ranks: rank 0's engine thread leases, fills, reads and seals each rank's copy.
++const std = @import("std");
++const follow = @import("cuda_follow.zig");
++const image = @import("cuda_disk_image.zig");
++const Engine = @import("cuda_engine.zig").Engine;
++
++/// A disk step's op (Header.flags); its id is `a`, its image offset `seed`, its bytes `depth`, its rank `top_k`.
++pub const Op = enum(u32) { blank = 1, put, take, seal, prefixes };
++const kind = @intFromEnum(follow.Kind.disk);
++const seal_ids = @sizeOf([7]u64) / @sizeOf(u32);
++
++/// This rank's image shape (every sequence of the engine has the same).
++pub fn shape(e: *const Engine) !image.Shape {
++    return image.Shape.of(e);
++}
++
++/// The words of a kept state on this rank: its position, head rows, ring bases, KDA parity and cuts below.
++pub fn wordsOf(e: *const Engine, id: u64) !image.Words {
++    const s = e.snaps.get(id) orelse return error.NoKeptState;
++    if (s.cur.len > 64) return error.SnapshotShape;
++    var cur: u64 = 0;
++    for (s.cur, 0..) |b, i| cur |= @as(u64, b) << @intCast(i);
++    return .{ .at = s.pos, .mtp_len = s.mtp_len, .base = s.bases[0], .mtp_base = s.bases[1], .cur = cur, .below = s.below };
++}
++
++/// Bytes [off, off + host.len) of this rank's image of `id`, out (lease to host) or in; unsealed: before its head only.
++pub fn copy(e: *Engine, id: u64, off: u64, host: []u8, out: bool) !void {
++    const s = e.snaps.get(id) orelse return error.NoKeptState;
++    const sh = try shape(e);
++    const at: u32 = @intCast(s.pos);
++    if (s.len == 0 and off + host.len > image.Words.bytes + image.front(sh, at)) return error.DiskOrder;
++    var segs: std.ArrayList(image.Seg) = .empty;
++    defer segs.deinit(e.gpa);
++    try image.segments(sh, at, s.mtp_len, &segs, e.gpa);
++    var w = (try wordsOf(e, id)).encode();
++    const pool = if (e.snap_pages) |*p| p else return error.NoSnapshotCache;
++    try (image.Copy{ .d = e.d, .pool = pool, .stream = e.stream, .lease = &s.lease, .segs = segs.items, .words = &w }).run(off, host, out);
++}
++
++/// Rank 0's link at TP, else null (one rank: every op is local).
++fn leader(e: *Engine) ?follow.Leader {
++    const l = e.link orelse return null;
++    return .{ .e = e, .link = @ptrCast(@alignCast(l)) };
++}
++
++/// Rank 0: whether the other ranks sleep on their lines (no stream), and putting them back to sleep after disk steps.
++pub fn asleep(e: *Engine) bool {
++    return if (leader(e)) |x| x.link.asleep else false;
++}
++
++pub fn rest(e: *Engine) !void {
++    if (leader(e)) |x| try x.idle();
++}
++
++/// Rank 0: a new id leased at `at` on every rank (rank 0 first: the ranks' pools match, so theirs cannot fail apart).
++pub fn blank(e: *Engine, at: u32) !u64 {
++    if (e.next_snap > std.math.maxInt(u32)) return error.SnapshotIdLimit;
++    const id = e.next_snap;
++    try e.blankAs(id, at);
++    e.next_snap += 1;
++    if (leader(e)) |x| try x.disk(.{ .kind = kind, .flags = @intFromEnum(Op.blank), .a = id, .seed = at }, &.{});
++    return id;
++}
++
++/// Rank 0: `bytes` into rank `rank`'s image of `id` at `off` (rank 0's own lease, or through the link in pieces).
++pub fn put(e: *Engine, rank: u32, id: u64, off: u64, bytes: []const u8) !void {
++    if (rank == 0) return copy(e, id, off, @constCast(bytes), false);
++    const x = leader(e) orelse return error.NoRank;
++    const room = x.link.ids.len * 4;
++    var done: usize = 0;
++    while (done < bytes.len) {
++        const n = @min(room, bytes.len - done);
++        const words = (n + 3) / 4;
++        @memcpy(std.mem.sliceAsBytes(x.link.ids[0..words])[0..n], bytes[done..][0..n]);
++        try x.disk(.{ .kind = kind, .flags = @intFromEnum(Op.put), .a = id, .seed = off + done, .depth = @intCast(n), .top_k = rank }, x.link.ids[0..words]);
++        done += n;
++    }
++}
++
++/// Rank 0: rank `rank`'s image bytes of `id` from `off` into `out`.
++pub fn take(e: *Engine, rank: u32, id: u64, off: u64, out: []u8) !void {
++    if (rank == 0) return copy(e, id, off, out, true);
++    const x = leader(e) orelse return error.NoRank;
++    const room = x.link.ids.len * 4;
++    var done: usize = 0;
++    while (done < out.len) {
++        const n = @min(room, out.len - done);
++        try x.disk(.{ .kind = kind, .flags = @intFromEnum(Op.take), .a = id, .seed = off + done, .depth = @intCast(n), .top_k = rank }, &.{});
++        try x.link.from(rank, n);
++        try x.link.buf.download(64, out[done..][0..n]);
++        done += n;
++    }
++}
++
++/// Rank 0: every rank's blank `id` sealed with `w` (its head's rows, ring bases, KDA parity and cuts below).
++pub fn seal(e: *Engine, id: u64, w: image.Words) !void {
++    try e.sealState(id, w.mtp_len, .{ w.base, w.mtp_base }, w.cur, w.below);
++    if (leader(e)) |x| {
++        const words = w.encode();
++        try x.disk(.{ .kind = kind, .flags = @intFromEnum(Op.seal), .a = id }, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(&words)));
++    }
++}
++
++/// Rank 0: every rank's prefix bytes in rank order (the part of a state each rank holds alone).
++pub fn prefixes(e: *Engine, out: []u64) !void {
++    const mine = (try shape(e)).prefix;
++    const x = leader(e) orelse {
++        if (out.len != 1) return error.NoRank;
++        out[0] = mine;
++        return;
++    };
++    try x.disk(.{ .kind = kind, .flags = @intFromEnum(Op.prefixes) }, &.{});
++    try gather(x.link, e, mine, out);
++}
++
++fn gather(l: *follow.Link, e: *const Engine, mine: u64, out: []u64) !void {
++    try @import("cuda_ranks.zig").gather(u64, l.d, l.lib, l.comm, l.stream, e.share.rank, mine, out);
++}
++
++/// A rank other than 0: rank 0's disk step on this rank's copy of its state.
++pub fn step(e: *Engine, l: *follow.Link, h: follow.Header, ids: []const u32) !void {
++    if (h.flags < @intFromEnum(Op.blank) or h.flags > @intFromEnum(Op.prefixes)) return error.BadStep;
++    const op: Op = @enumFromInt(h.flags);
++    const rank: u32 = @intCast(e.share.rank);
++    switch (op) {
++        .blank => try e.blankAs(h.a, @intCast(h.seed)),
++        .seal => {
++            if (ids.len != seal_ids) return error.BadStep;
++            var x: [7]u64 = undefined;
++            @memcpy(std.mem.sliceAsBytes(&x), std.mem.sliceAsBytes(ids));
++            const w = try image.Words.decode(x, @intCast((e.snaps.get(h.a) orelse return error.NoKeptState).pos));
++            try e.sealState(h.a, w.mtp_len, .{ w.base, w.mtp_base }, w.cur, w.below);
++        },
++        .put => if (h.top_k == rank) {
++            if (h.depth > ids.len * 4) return error.BadStep;
++            try copy(e, h.a, h.seed, @constCast(std.mem.sliceAsBytes(ids))[0..h.depth], false);
++        },
++        .take => {
++            if (h.depth > l.ids.len * 4) return error.BadStep;
++            if (h.top_k == rank) {
++                const host = std.mem.sliceAsBytes(l.ids)[0..h.depth];
++                try copy(e, h.a, h.seed, host, true);
++                try l.buf.uploadAsync(64, host, l.stream.handle);
++            }
++            try l.from(h.top_k, h.depth);
++        },
++        .prefixes => {
++            var out: [64]u64 = undefined;
++            if (e.share.world > out.len) return error.BadStep;
++            try gather(l, e, (try shape(e)).prefix, out[0..e.share.world]);
++        },
++    }
++}
+diff --git a/zig/src/families/glm/cuda_engine.zig b/zig/src/families/glm/cuda_engine.zig
+index 77aed71..791c203 100644
+--- a/zig/src/families/glm/cuda_engine.zig
++++ b/zig/src/families/glm/cuda_engine.zig
+@@ -97,6 +97,7 @@ pub const Engine = struct {
+     snaps: std.AutoHashMapUnmanaged(u64, Snap) = .empty, // kept prompt states by id (the same ids on every rank)
+     snap_pages: ?snapshots.pages.Pool = null,
+     snap_setup: ?snapshots.Setup = null,
++    link: ?*anyopaque = null, // rank 0 at TP: its follow.Link, for the disk steps (cuda_disk_ranks)
+     next_snap: u64 = 1, // rank 0: the next id
+     announce: u64 = 0, // rank 0: a state kept at this chunk's mark, for the other ranks to copy at its gate
+     dropped: std.ArrayList(u32) = .empty, // rank 0: ids dropped since the other ranks last heard (cuda_follow)
+@@ -502,6 +503,8 @@ pub const Engine = struct {
+     pub const prepareSnapshots = snapshots.prepare;
+     pub const keepState = snapshots.keep;
+     pub const keepAs = snapshots.keepAs;
++    pub const blankAs = snapshots.blankAs;
++    pub const sealState = snapshots.seal;
+     pub const restoreState = snapshots.restore;
+     pub const holds = snapshots.holds;
+     pub const dropState = snapshots.drop;
+diff --git a/zig/src/families/glm/cuda_engine_types.zig b/zig/src/families/glm/cuda_engine_types.zig
+index 2c6c7ba..837e637 100644
+--- a/zig/src/families/glm/cuda_engine_types.zig
++++ b/zig/src/families/glm/cuda_engine_types.zig
+@@ -23,7 +23,7 @@ pub const Seq = struct {
+ };
+ 
+ /// One rank's copy of a kept prompt state: the state arena's bytes and the host fields beside them.
+-pub const Snap = struct { lease: @import("cuda_snapshot_pages.zig").Lease, len: usize, pos: usize, mtp_len: usize, cur: []u1, bases: [2]usize, shared: usize = 0, home: ?u8 = null };
++pub const Snap = struct { lease: @import("cuda_snapshot_pages.zig").Lease, len: usize, pos: usize, mtp_len: usize, cur: []u1, bases: [2]usize, shared: usize = 0, home: ?u8 = null, below: u64 = 0 };
+ 
+ /// Where a prompt pass resumes: a kept state (every rank holds `id`) at `at`, a cold pass's cut (cuda_prompt_cuts).
+ pub const Resume = struct { id: u64, at: usize };
+diff --git a/zig/src/families/glm/cuda_follow.zig b/zig/src/families/glm/cuda_follow.zig
+index 8381e73..88fa064 100644
+--- a/zig/src/families/glm/cuda_follow.zig
++++ b/zig/src/families/glm/cuda_follow.zig
+@@ -16,7 +16,7 @@ const sparse = @import("cuda_sparse.zig");
+ const prompt_pair = @import("cuda_prompt_pair.zig");
+ const Engine = engine.Engine;
+ 
+-pub const Kind = enum(u32) { begin = 1, prefill, verify, keep, draft, end, drop, release, chunk, shared, image, block, many, redraw, idle, snapshots, pool, form, cuts, layout, keep_many, keep_and_block };
++pub const Kind = enum(u32) { begin = 1, prefill, verify, keep, draft, end, drop, release, chunk, shared, image, block, many, redraw, idle, snapshots, pool, form, cuts, layout, keep_many, keep_and_block, disk };
+ 
+ /// One step as it crosses: 64 bytes, then `n` u32 ids.
+ pub const Header = extern struct {
+@@ -167,6 +167,14 @@ pub const Link = struct {
+         if (isRoceFollowKind(hh.kind)) l.next_roce = true;
+     }
+ 
++    /// `bytes` after the header from rank `root` into every rank's buffer (a disk step's take: cuda_disk_ranks).
++    pub fn from(l: *Link, root: u32, bytes: usize) !void {
++        if (bytes == 0) return;
++        if (64 + bytes > l.buf.len) return error.TooManyIds;
++        try l.lib.check(l.lib.api.ncclBroadcast(l.buf.ptr + 64, l.buf.ptr + 64, bytes, .u8, @intCast(root), l.comm, l.stream.handle), "ncclBroadcast");
++        try l.stream.synchronize();
++    }
++
+     /// `bytes` at `ptr` from rank 0 into every rank's `ptr` (image rows: the follower's buffer is the same size).
+     pub fn rows(l: *Link, ptr: u64, bytes: usize) !void {
+         if (bytes == 0) return;
+@@ -465,6 +473,14 @@ pub const Leader = struct {
+         x.e.m.experts.fact = fact;
+     }
+ 
++    /// A kept state's disk step (cuda_disk_ranks): its op and ids to every rank.
++    pub fn disk(x: Leader, h: Header, ids: []const u32) !void {
++        try x.flush();
++        var hh = h;
++        hh.kind = @intFromEnum(Kind.disk);
++        try x.send(hh, ids);
++    }
++
+     /// The other ranks leave their loops.
+     pub fn end(x: Leader) !void {
+         try x.send(.{ .kind = @backingInt(Kind.end) }, &.{});
+@@ -499,7 +515,7 @@ pub fn follow(e: *Engine, link: *Link) !void {
+         const step = try link.receive();
+         const h = step.h;
+         const kind: Kind = @fromBackingInt(@intCast(h.kind));
+-        if (kind != .end and kind != .drop and kind != .shared and kind != .block and kind != .many and kind != .idle and kind != .snapshots and kind != .pool and kind != .form and kind != .layout and kind != .keep_many and kind != .keep_and_block) try e.bind(h.slot);
++        if (kind != .end and kind != .drop and kind != .shared and kind != .block and kind != .many and kind != .idle and kind != .snapshots and kind != .pool and kind != .form and kind != .layout and kind != .keep_many and kind != .keep_and_block and kind != .disk) try e.bind(h.slot);
+         e.prompt_logprobs = if (promptRows(h)) .{} else null;
+         e.structured = structuredStep(h); // rank 0 alone masks them
+         switch (kind) {
+@@ -600,6 +616,7 @@ pub fn follow(e: *Engine, link: *Link) !void {
+                 try @import("cuda_snapshots.zig").agree(e, h.a);
+             },
+             .layout => try checkLayout(e, h.a),
++            .disk => try @import("cuda_disk_ranks.zig").step(e, link, h, step.ids),
+             .drop => for (step.ids) |id| e.dropState(id),
+             .release => e.release(h.slot),
+             .idle => cuda.tp_watch.sleep(e.io),
+diff --git a/zig/src/families/glm/cuda_native.zig b/zig/src/families/glm/cuda_native.zig
+index 0c078c3..22ae12c 100644
+--- a/zig/src/families/glm/cuda_native.zig
++++ b/zig/src/families/glm/cuda_native.zig
+@@ -339,6 +339,7 @@ fn finishRank(a: OpenArgs) !Loaded {
+     own.link = try follow.Link.init(gpa, ctx.d, &own.group.lib, own.group.comm, own.e.stream, try linkCapacity(cap, o.vision));
+     own.link.attachRoce(own.group.fast, p.rank, p.world);
+     errdefer own.link.deinit();
++    if (p.rank == 0 and p.world > 1) own.e.link = &own.link; // its disk steps (cuda_disk_ranks) cross on the link
+     try @import("cuda_prompt_logprobs.zig").prepare(own.e);
+     own.e.snap_setup = .{ .ptr = own, .run = readySnapshots };
+     try @import("cuda_kv_host.zig").prepare(ctx.d, @import("cuda_state.zig").pageBytes(&own.e.w), own.e.capacity, own.e.w.config.kv_lora * 2);
+diff --git a/zig/src/families/glm/cuda_snapshot_pages.zig b/zig/src/families/glm/cuda_snapshot_pages.zig
+index 4a65946..bfee6b4 100644
+--- a/zig/src/families/glm/cuda_snapshot_pages.zig
++++ b/zig/src/families/glm/cuda_snapshot_pages.zig
+@@ -111,6 +111,25 @@ pub const Pool = struct {
+         }
+     }
+ 
++    /// `n` bytes of the lease from byte `at` to (`out`) or from a host buffer, a page at a time, on `stream`
++    /// (a disk image's gather and scatter: cuda_disk_image.Copy).
++    pub fn stage(p: *const Pool, stream: cuda.Stream, lease: *const Lease, at: usize, host: []u8, out: bool) !void {
++        if (at + host.len > lease.ids.items.len * page) return error.SnapshotSize;
++        const arena = p.arena orelse return error.NoSnapshotRoom;
++        const d = arena.driver();
++        var done: usize = 0;
++        while (done < host.len) {
++            const x = at + done;
++            const len = @min(host.len - done, page - x % page);
++            const dev = arena.ptr() + @as(u64, lease.ids.items[x / page]) * page + x % page;
++            if (out) {
++                try d.check(d.api.cuMemcpyDtoHAsync_v2(host[done..].ptr, dev, len, stream.handle), "cuMemcpyDtoHAsync");
++            } else try d.check(d.api.cuMemcpyHtoDAsync_v2(dev, host[done..].ptr, len, stream.handle), "cuMemcpyHtoDAsync");
++            done += len;
++        }
++        try stream.synchronize();
++    }
++
+     /// `n` bytes of the lease from byte `at` into device memory at `dst` (a carry's staging), on `stream`.
+     pub fn copyOut(p: *const Pool, stream: cuda.Stream, lease: *const Lease, at: usize, dst: u64, n: usize) !void {
+         if (at + n > lease.ids.items.len * page) return error.SnapshotSize;
+diff --git a/zig/src/families/glm/cuda_snapshots.zig b/zig/src/families/glm/cuda_snapshots.zig
+index 31b0640..af48ed7 100644
+--- a/zig/src/families/glm/cuda_snapshots.zig
++++ b/zig/src/families/glm/cuda_snapshots.zig
+@@ -72,8 +72,43 @@ pub fn keepAs(e: anytype, id: u64) !void {
+     e.snaps.putAssumeCapacityNoClobber(id, .{ .lease = lease, .len = plan.len, .pos = e.cur.st.pos, .mtp_len = e.cur.st.mtp_len, .cur = cur, .bases = .{ e.cur.st.base, e.cur.st.mtp_base }, .shared = plan.shared, .home = if (hold) |h| h.owner else null });
+ }
+ 
++/// A disk read's state: `at`'s pages leased under rank 0's id on each rank, refused by `restore` until `seal`.
++pub fn blankAs(e: anytype, id: u64, at: usize) !void {
++    if (e.snaps.contains(id)) return error.StateKept;
++    const pool = if (e.snap_pages) |*p| p else return error.NoSnapshotCache;
++    var lease = try pool.take(bytes(e, at));
++    errdefer pool.give(&lease);
++    const cur = try e.gpa.alloc(u1, e.cur.st.cur.len);
++    @memset(cur, 0);
++    e.snaps.putAssumeCapacityNoClobber(id, .{ .lease = lease, .len = 0, .pos = at, .mtp_len = 0, .cur = cur, .bases = .{ 0, 0 } });
++}
++
++/// Whether an index ring of `rows` rows based at `base` holds every row up to `len`, as the image's ring bytes do.
++fn ringHolds(base: usize, len: usize, rows: usize) bool {
++    return base <= len and len - base <= rows;
++}
++
++/// A blank state made whole from its image's words (its bytes are in or follow): a restore takes it from here.
++pub fn seal(e: anytype, id: u64, mtp_len: usize, bases: [2]usize, cur: u64, below: u64) !void {
++    const s = e.snaps.getPtr(id) orelse return error.NoKeptState;
++    if (s.len != 0) return error.StateKept;
++    if (s.cur.len > 64 or (s.cur.len < 64 and cur >> @intCast(s.cur.len) != 0)) return error.DiskWords;
++    const head = if (e.mtp) @min(e.capacity, s.pos + @import("cuda_state.zig").window_rows) else 0;
++    if (mtp_len > head) return error.DiskWords;
++    const rows = e.cur.st.ring_rows;
++    if (!ringHolds(bases[0], s.pos, rows) or !ringHolds(bases[1], mtp_len, rows)) return error.DiskWords;
++    const n = try layout.Plan.size(&e.cur.st, &e.c, e.capacity, s.pos, if (e.mtp) mtp_len else null, 0);
++    if (n == 0 or n > s.lease.ids.items.len * pages.page) return error.SnapshotSize;
++    for (s.cur, 0..) |*b, i| b.* = @intCast(cur >> @intCast(i) & 1);
++    s.len = n;
++    s.mtp_len = mtp_len;
++    s.bases = bases;
++    s.below = below;
++}
++
+ pub fn restore(e: anytype, id: u64) !void {
+     const s = e.snaps.getPtr(id) orelse return error.NoKeptState;
++    if (s.len == 0) return error.UnsealedState; // a disk read's blank: its words have not sealed it
+     const pool = if (e.snap_pages) |*p| p else return error.NoSnapshotCache;
+     const hold = holdOf(e);
+     const home: ?u8 = if (e.settings.kv_shard.on) s.home else null;
+diff --git a/zig/src/native/cuda.zig b/zig/src/native/cuda.zig
+index 9b2f3cd..fe7ddf7 100644
+--- a/zig/src/native/cuda.zig
++++ b/zig/src/native/cuda.zig
+@@ -397,7 +397,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
+         const store = try gpa.create(pc.Store);
+         errdefer gpa.destroy(store);
+         // rules and budget from the family's snap_* declarations (cuda_snaps.zig)
+-        const image: ?*const pc.rows.Image = if (F == nemotron.native) &cuda_disk.image else if (comptime cuda_disk.keptDisk(F)) |K| &K.image else null;
++        const image: ?*const pc.rows.Image = if (F == nemotron.native) &cuda_disk.image else if (F == @import("glm_cuda").native) &@import("cuda_glm_disk.zig").image else if (comptime cuda_disk.keptDisk(F)) |K| &K.image else null;
+         const copies: pc.Snapshots = .{ .ptr = loaded.target, .vtable = &snaps.Snaps(F, image).vtable };
+         var rules = snaps.passRules(F, @import("cuda_startup.zig").rows(F, loaded));
+         if (@hasDecl(F, "snap_interior_grid")) rules.interior_grid = F.snap_interior_grid(loaded.target);
+@@ -411,7 +411,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
+         try kv_pages.store(F, store, loaded, kept); // its snapshot slots, before a disk probe takes one
+         h.store = store;
+         if (o.learn_conversations) if (o.learn) |root| {
+-            if (F == nemotron.native) try cuda_disk.attach(a, io, &g.ctx, o, root, kernels, loaded, store);
++            if (F == nemotron.native) try cuda_disk.attach(a, io, &g.ctx, o, root, kernels, loaded, store) else if (F == @import("glm_cuda").native) try @import("cuda_glm_disk.zig").attach(a, io, &g.ctx, o, root, kernels, loaded, store);
+             if (comptime cuda_disk.keptDisk(F)) |K| try cuda_disk.attachKept(K, F.model_type, a, io, &g.ctx, o, root, kernels, loaded, store);
+         };
+     }
+diff --git a/zig/src/native/cuda_glm_disk.zig b/zig/src/native/cuda_glm_disk.zig
+new file mode 100644
+index 0000000..331bc45
+--- /dev/null
++++ b/zig/src/native/cuda_glm_disk.zig
+@@ -0,0 +1,200 @@
++//! GLM-5.3-Flash's CUDA kept states on disk (--learn-conversations): every rank's part in rank 0's files.
++const std = @import("std");
++const cuda = @import("cuda");
++const api = @import("engine_api");
++const lanes = @import("lanes");
++const glm = @import("glm_cuda");
++const cuda_disk = @import("cuda_disk.zig");
++const img = glm.disk_image;
++const ranks = glm.disk_ranks;
++const rows = api.prompt_cache.rows;
++const Engine = glm.engine.Engine;
++const Kept = glm.engine.Kept;
++const Allocator = std.mem.Allocator;
++
++pub const image: rows.Image = .{ .parts = parts, .gather = gather, .blank = blank, .scatter = scatter, .whole = whole };
++
++/// Every rank's prefix bytes, read at attach (one GLM engine a process; rank 0 alone serves).
++var prefix_buf: [64]u64 = undefined;
++var prefixes: []const u64 = &.{};
++
++fn engineOf(ptr: *anyopaque) *Engine {
++    return @ptrCast(@alignCast(ptr));
++}
++
++fn parts(ptr: *anyopaque, at: u32, out: *std.ArrayList(rows.image.Part), a: Allocator) anyerror!void {
++    var list: std.ArrayList(img.Part) = .empty;
++    defer list.deinit(a);
++    try img.storeParts(try ranks.shape(engineOf(ptr)), prefixes, at, &list, a);
++    for (list.items) |p| try out.append(a, .{ .bytes = p.bytes, .row = p.row, .per = p.per });
++}
++
++/// The other ranks asleep before a disk call go back to sleep after it (their lines, not NCCL, wait meanwhile).
++const Rest = struct {
++    e: *Engine,
++    asleep: bool,
++
++    fn of(e: *Engine) Rest {
++        return .{ .e = e, .asleep = ranks.asleep(e) };
++    }
++
++    fn done(r: Rest) void {
++        if (r.asleep) ranks.rest(r.e) catch |err| std.log.warn("glm: the ranks did not sleep after a disk step ({s})", .{@errorName(err)});
++    }
++};
++
++fn gather(ptr: *anyopaque, saved: api.prompt_cache.Saved, ranges: []const rows.image.Range, out: []u8) anyerror!void {
++    const e = engineOf(ptr);
++    const k: *Kept = @ptrCast(@alignCast(saved));
++    const rest = Rest.of(e);
++    defer rest.done();
++    var pieces: std.ArrayList(img.Piece) = .empty;
++    defer pieces.deinit(e.gpa);
++    const sh = try ranks.shape(e);
++    var o: usize = 0;
++    for (ranges) |g| {
++        pieces.clearRetainingCapacity();
++        try img.route(sh, prefixes, k.at, g.off, g.len, &pieces, e.gpa);
++        for (pieces.items) |p| {
++            const n: usize = @intCast(p.len);
++            try ranks.take(e, p.rank, k.id, p.off, out[o..][0..n]);
++            o += n;
++        }
++    }
++}
++
++/// A new id leased at `at` on every rank, filled by `scatter` and sealed by the words in its last one.
++fn blank(ptr: *anyopaque, at: u32) anyerror!api.prompt_cache.Saved {
++    const e = engineOf(ptr);
++    const rest = Rest.of(e);
++    defer rest.done();
++    const k = try e.gpa.create(Kept);
++    errdefer e.gpa.destroy(k);
++    k.* = .{ .id = try ranks.blank(e, at), .at = at };
++    return @ptrCast(k);
++}
++
++/// The last scatter brings the state's own file, words first: every rank seals it then (the words place the head).
++fn scatter(ptr: *anyopaque, saved: api.prompt_cache.Saved, ranges: []const rows.image.Range, in: []const u8) anyerror!void {
++    const e = engineOf(ptr);
++    const k: *Kept = @ptrCast(@alignCast(saved));
++    const rest = Rest.of(e);
++    defer rest.done();
++    if (ranges.len > 0 and ranges[0].off == 0) {
++        if (ranges[0].len < img.Words.bytes) return error.DiskWords;
++        var x: [7]u64 = undefined;
++        @memcpy(std.mem.sliceAsBytes(&x), in[0..img.Words.bytes]);
++        const w = try img.Words.decode(x, k.at);
++        try ranks.seal(e, k.id, w);
++        k.below = w.below;
++    }
++    var pieces: std.ArrayList(img.Piece) = .empty;
++    defer pieces.deinit(e.gpa);
++    const sh = try ranks.shape(e);
++    var o: usize = 0;
++    for (ranges) |g| {
++        pieces.clearRetainingCapacity();
++        try img.route(sh, prefixes, k.at, g.off, g.len, &pieces, e.gpa);
++        for (pieces.items) |p| {
++            const n: usize = @intCast(p.len);
++            const bytes = in[o..][0..n];
++            o += n;
++            if (p.rank == 0 and p.off < img.Words.bytes) continue; // the words went with the seal
++            try ranks.put(e, p.rank, k.id, p.off, bytes);
++            if (p.shared) for (prefixes[1..], 1..) |q, r| try ranks.put(e, @intCast(r), k.id, p.off - prefixes[0] + q, bytes);
++        }
++    }
++}
++
++fn whole(ptr: *anyopaque, saved: api.prompt_cache.Saved) bool {
++    const k: *Kept = @ptrCast(@alignCast(saved));
++    const s = engineOf(ptr).snaps.get(k.id) orelse return false;
++    return s.len != 0;
++}
++
++/// A fixed prompt's store image hashed, and each other rank's shared bytes checked equal to rank 0's (taken as theirs).
++fn probe(a: Allocator, io: std.Io, backend: lanes.backend.Backend, e: *Engine) !struct { hash: u64, rate: f64 } {
++    const mark: u32 = glm.native.prompt_rows;
++    var toks: [glm.native.prompt_rows + 40]u32 = undefined;
++    for (&toks, 0..) |*x, i| x.* = @intCast(1000 + i * 7919 % 50000);
++    const Hook = struct {
++        e: *Engine,
++        saved: ?*anyopaque = null,
++        failed: ?anyerror = null,
++        fn at(p: *anyopaque, _: *lanes.Stream, m: u32) void {
++            const h: *@This() = @ptrCast(@alignCast(p));
++            h.saved = glm.native.snap_save(h.e, null, m) catch |err| {
++                h.failed = err;
++                return;
++            };
++        }
++    };
++    var hook: Hook = .{ .e = e };
++    const marks = [_]u32{mark};
++    var s = try lanes.Stream.init(a, .{ .id = "probe", .prompt = &toks, .max_new = 1, .drafts = e.mtp, .reuse = .{ .marks = &marks, .hook = .{ .ptr = &hook, .at = Hook.at } } });
++    defer s.deinit(a);
++    const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
++    backend.vtable.prefill(backend.ptr, &s) catch |err| {
++        backend.vtable.release(backend.ptr, &s);
++        return err;
++    };
++    const ns = std.Io.Clock.awake.now(io).toNanoseconds() - t0;
++    backend.vtable.release(backend.ptr, &s);
++    const saved = hook.saved orelse return hook.failed orelse error.ProbeUnmarked;
++    defer glm.native.snap_drop(e, saved);
++    const k: *Kept = @ptrCast(@alignCast(saved));
++    const sh = try ranks.shape(e);
++    const own = img.imageBytes(sh, mark);
++    var total = own;
++    for (prefixes[1..]) |p| total += p;
++    const bytes = try a.alloc(u8, @intCast(total));
++    try gather(e, saved, &.{.{ .off = 0, .len = total }}, bytes);
++    const shared = bytes[@intCast(img.Words.bytes + sh.prefix)..@intCast(own)];
++    const theirs = try a.alloc(u8, shared.len);
++    for (prefixes[1..], 1..) |q, r| {
++        try ranks.take(e, @intCast(r), k.id, img.Words.bytes + q, theirs);
++        if (!std.mem.eql(u8, shared, theirs)) return error.RanksDiffer;
++    }
++    try ranks.rest(e);
++    return .{ .hash = std.hash.Wyhash.hash(0x676c6d, bytes), .rate = @as(f64, @floatFromInt(toks.len)) / (@as(f64, @floatFromInt(@max(ns, 1))) / 1e9) };
++}
++
++/// --learn-conversations: every rank's prefix read, the identity probed on this thread, the store attached.
++pub fn attach(a: Allocator, io: std.Io, ctx: *const cuda.Context, o: api.Open, root: []const u8, kernels: ?[]const u8, loaded: anytype, store: *api.prompt_cache.Store) !void {
++    const e: *Engine = loaded.target;
++    if (e.share.world > prefix_buf.len) return error.TooManyRanks;
++    if (e.settings.kv_shard.on) return error.KvShardKept; // the latent rows live on their home rank alone: refused
++    if (e.share_pages) return error.KvShareKept; // the shared store's pages hold a prefix's rows: refused (backend())
++    try ranks.prefixes(e, prefix_buf[0..e.share.world]);
++    prefixes = prefix_buf[0..e.share.world];
++    const sh = try ranks.shape(e);
++    var facts: std.ArrayList(u64) = .empty;
++    defer facts.deinit(a);
++    try facts.appendSlice(a, &.{ e.share.world, sh.capacity, sh.layers, sh.latent, sh.scales, sh.ring_rows, sh.ring_row, sh.pk_rows, sh.pooled_row, sh.tail, @intFromBool(sh.head), @intFromBool(e.drafter != null) });
++    try facts.appendSlice(a, prefixes);
++    const p = try probe(a, io, loaded.backend, e);
++    const id = try cuda_disk.identityOf(a, io, ctx, o.dir, kernels, facts.items, p.hash, .{ .family = glm.native.model_type, .backend = "cuda" });
++    const gibs = struct {
++        fn bytes(g: f64) u64 {
++            return @intFromFloat(g * (1 << 30));
++        }
++    }.bytes;
++    // spill stays off: an eviction would gather on rank 0 mid-pass while the other ranks wait in the gate's all-reduce
++    const r = try rows.attach(store.gpa, store, .{
++        .root = root,
++        .identity = id,
++        .cap = gibs(o.learn_gib),
++        .floor = gibs(o.learn_min_free_gib),
++        .daily = gibs(o.learn_daily_gib),
++        .lookahead = store.rules.lookahead,
++        .planned = store.rules.planned,
++        .grid = store.rules.grid,
++        .longest = @intCast(e.capacity),
++    });
++    r.prefill_rate = p.rate;
++    std.log.info("glm: conversation states on disk in {s} ({d} states, {d} MiB of {d} MiB; {d} ranks' parts)", .{ r.dir, r.states.items.len, r.held() >> 20, r.cap >> 20, prefixes.len });
++}
++
++test {
++    std.testing.refAllDecls(@This());
++}
+diff --git a/zig/src/native/cuda_refusal.zig b/zig/src/native/cuda_refusal.zig
+index 070dd32..8853434 100644
+--- a/zig/src/native/cuda_refusal.zig
++++ b/zig/src/native/cuda_refusal.zig
+@@ -48,7 +48,7 @@ pub fn unranked(o: api.Open) ?[]const u8 {
+ const lfm2_vision = "--vision: LFM2 reads the checkpoint's images through its own tower without the flag; " ++
+     "serve it without --vision";
+ 
+-/// A family takes --drafter only if it says so, and --learn-conversations only as Nemotron; null: `o` may open `F`.
++/// A family takes --drafter only if it says so, and --learn-conversations only as Nemotron, GLM or a kept_disk family.
+ pub fn family(comptime F: type, o: api.Open) ?[]const u8 {
+     if (qwen35Tp(F, o)) |why| return why; // ahead of every flag's own refusal: no rank of this family serves yet
+     if (o.vision != null and !(@hasDecl(F, "Options") and @hasField(F.Options, "vision")))
+@@ -57,11 +57,13 @@ pub fn family(comptime F: type, o: api.Open) ?[]const u8 {
+     if (o.tp != 1 and !ranked) return no_ranks;
+     // ahead of the drafter's and --learn-conversations' refusals (--spill-gib sets that flag), on a line of its own
+     if (o.spill == .evicted and F != nemotron.native and @import("cuda_disk.zig").keptDisk(F) == null) return "--spill-gib keeps evicted states on disk for Nemotron, the Qwen hybrids, Flash Next, Gemma 4, Dory and Spark2.5 only on CUDA: serve this model without it";
++    // GLM's disk store writes every rank's part between passes and stages nothing at eviction (cuda_glm_disk.attach)
++    if (F == @import("glm_cuda").native and (o.spill != .off or o.keep != null)) return "--spill-gib and --checkpoint-slots: GLM-5.3-Flash on CUDA keeps states on disk with --learn-conversations alone; serve it without them";
+     if (o.drafter != null and !(@hasDecl(F, "takes_drafter") and F.takes_drafter)) {
+         if (@hasDecl(F, "drafter_refusal")) return F.drafter_refusal; // a family without an MTP head says so itself
+         return "--drafter loads a separate drafter, and this CUDA family drafts with its own MTP head: serve without --drafter";
+     }
+-    if (o.learn_conversations and F != nemotron.native and @import("cuda_disk.zig").keptDisk(F) == null) return "--learn-conversations keeps conversation states on disk for Nemotron, the Qwen hybrids, Flash Next, Gemma 4, Dory and Spark2.5 only on CUDA: serve this model without it";
++    if (o.learn_conversations and F != nemotron.native and F != @import("glm_cuda").native and @import("cuda_disk.zig").keptDisk(F) == null) return "--learn-conversations keeps conversation states on disk for Nemotron, GLM-5.3-Flash, the Qwen hybrids, Flash Next, Gemma 4, Dory and Spark2.5 only on CUDA: serve this model without it";
+     if (o.learn_conversations and o.tp > 1) if (@import("cuda_disk.zig").keptDisk(F)) |K| if (@hasDecl(K, "one_rank") and K.one_rank) return "--learn-conversations keeps one rank's states on disk for this CUDA family: serve without --tp or without --learn-conversations";
+     if (o.kv8 and !(@hasDecl(F, "Options") and @hasField(F.Options, "kv8"))) return "--kv-cache fp8: this CUDA family keeps bf16 caches; serve without it";
+     if (o.prompt_int8 and !(@hasDecl(F, "Options") and @hasField(F.Options, "prompt_int8"))) return "--prompt-precision int8: this CUDA family's prompt matmuls take bf16 inputs; serve without it";
+@@ -256,7 +258,7 @@ test "a family with no head of its own words its --drafter refusal" {
+     try std.testing.expectEqualStrings("--drafter: none yet", family(Headless, .{ .dir = "d", .model_type = "m", .drafter = "x" }) orelse "");
+ }
+ 
+-test "--learn-conversations opens Nemotron and a family whose states declare a disk image, no other" {
++test "--learn-conversations opens Nemotron, GLM-5.3-Flash and a family whose states declare a disk image, no other" {
+     const Other = struct {};
+     const Imaged = struct {
+         pub const kept_disk = struct {};
+@@ -281,6 +283,7 @@ test "--learn-conversations opens Nemotron and a family whose states declare a d
+     try std.testing.expect(family(AllRanks, .{ .dir = "d", .model_type = "m", .tp = 2, .learn_conversations = true }) == null);
+     try std.testing.expectStringStartsWith(family(Other, .{ .dir = "d", .model_type = "m", .learn_conversations = true }) orelse "", "--learn-conversations keeps");
+     try std.testing.expect(family(nemotron.native, .{ .dir = "d", .model_type = "nemotron_h", .learn_conversations = true }) == null);
++    try std.testing.expect(family(@import("glm_cuda").native, .{ .dir = "d", .model_type = "glm5_next", .learn_conversations = true }) == null);
+ }
+ 
+ test "CUDA MTP controls respect window and probability bounds" {
+@@ -349,14 +352,14 @@ test "--spill-gib and --checkpoint-slots open the families with a disk image; th
+     try std.testing.expect(backend(.{ .dir = "d", .model_type = "m" }) == null);
+ }
+ 
+-test "GLM keeps its prompt states in the process: no disk image, so --spill-gib and --learn-conversations refuse" {
+-    // TF_GLM_KV_LIVE_HALF's keeps omit the dead KDA half; they must never reach a store a server without the flag reads
++test "GLM keeps its states on disk with --learn-conversations alone; --spill-gib and --checkpoint-slots refuse" {
+     const glm = @import("glm_cuda").native;
+-    try std.testing.expect(@import("cuda_disk.zig").keptDisk(glm) == null);
+-    const spill: api.Open = .{ .dir = "d", .model_type = "glm5_next", .learn = "/s", .learn_conversations = true, .spill = .evicted };
+-    try std.testing.expectStringStartsWith(family(glm, spill) orelse "", "--spill-gib keeps evicted states");
+-    const learn: api.Open = .{ .dir = "d", .model_type = "glm5_next", .learn = "/s", .learn_conversations = true };
+-    try std.testing.expectStringStartsWith(family(glm, learn) orelse "", "--learn-conversations keeps");
++    try std.testing.expect(@import("cuda_disk.zig").keptDisk(glm) == null); // its disk module is wired in native/cuda.zig
++    try std.testing.expect(family(glm, .{ .dir = "d", .model_type = "glm5_next", .learn = "/s", .learn_conversations = true }) == null);
++    const finish: api.Open = .{ .dir = "d", .model_type = "glm5_next", .learn = "/s", .learn_conversations = true, .spill = .finish };
++    try std.testing.expectStringStartsWith(family(glm, finish) orelse "", "--spill-gib and --checkpoint-slots: GLM");
++    const slots: api.Open = .{ .dir = "d", .model_type = "glm5_next", .learn = "/s", .learn_conversations = true, .keep = 2 };
++    try std.testing.expectStringStartsWith(family(glm, slots) orelse "", "--spill-gib and --checkpoint-slots: GLM");
+ }
+ 
+ /// The scopes this open's startup check covers, from its flags and model type.
