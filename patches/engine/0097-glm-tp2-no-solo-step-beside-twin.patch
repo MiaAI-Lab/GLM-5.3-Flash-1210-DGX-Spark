@@ -1,0 +1,72 @@
+diff --git a/zig/build/glm_family_host.zig b/zig/build/glm_family_host.zig
+index a5ee6f7..f72d69f 100644
+--- a/zig/build/glm_family_host.zig
++++ b/zig/build/glm_family_host.zig
+@@ -83,6 +83,7 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, glm: *std.Build.Module, mod
+     b.step("test-glm-prompt-settings-host", "Actual opt-in settings and rank agreement on the CPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{"prompt K experiment"} })).step);
+     const request_starts = b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{"glm request starts:"} }));
+     b.step("test-glm-request-starts-host", "GLM message-start prompt cuts and the shared-KV startup refusal without devices").dependOn(&request_starts.step);
++    b.step("test-glm-prompt-pair-host", "GLM TP=2 paired prompt steps rank 0 chooses and the twin takes, without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{"glm prompt pair:"} })).step);
+     const mm_record = b.createModule(.{ .root_source_file = b.path("zig/test_support/glm_mm_cuda.zig"), .target = host, .optimize = .debug });
+     const mm_actual = b.createModule(.{ .root_source_file = b.path("zig/src/families/glm/cuda_mm.zig"), .target = host, .optimize = .debug, .imports = &.{.{ .name = "cuda", .module = mm_record }} });
+     const mm_policy = b.createModule(.{ .root_source_file = b.path("zig/glm_mm_policy_host.zig"), .target = host, .optimize = .debug, .imports = &.{ .{ .name = "cuda", .module = mm_record }, .{ .name = "mm", .module = mm_actual } } });
+diff --git a/zig/src/families/glm/cuda_prompt_pair.zig b/zig/src/families/glm/cuda_prompt_pair.zig
+index 14663b4..12e55ca 100644
+--- a/zig/src/families/glm/cuda_prompt_pair.zig
++++ b/zig/src/families/glm/cuda_prompt_pair.zig
+@@ -251,3 +251,39 @@ test "pair4096 and takesTwo decline pairing when a prompt-cache mark sits in chu
+     try std.testing.expect(!takesTwo(0, 3 * C, 2, &.{ C + 512 }));
+     try std.testing.expect(takesTwo(0, 3 * C, 2, &.{ 2 * C }));
+ }
++
++test "glm prompt pair: beside a twin a step pairedRows declines goes a chunk at a time, never solo (2227 rows at 245760)" {
++    const prompt_solo = @import("cuda_prompt_solo.zig");
++    const prompt_cuts = @import("cuda_prompt_cuts.zig");
++    const C = fw.prefill_rows;
++    const start: usize = 120 * C; // the BadChunk of 2026-12-11: resumed at 245760, a 247987-id prompt, alone
++    const len: usize = start + 2227;
++    const S = struct {
++        var dr: dflash.Drafter = undefined;
++    };
++    var seq: @import("cuda_engine_types.zig").Seq = .{ .st = undefined };
++    seq.st.base = start;
++    seq.st.ring_rows = fw.pair4096_rows;
++    var e: Engine = undefined;
++    e.pair = @as(Pair, undefined);
++    e.settings = .{};
++    e.prompt_logprobs = null;
++    e.prompt_profs = @splat(null);
++    e.cur = &seq;
++    e.pieces.count = 3;
++    e.images = null;
++    e.bp.rows = fw.solo_rows; // TP=2 pair4096's prompt buffers
++    e.share.world = 2;
++    e.drafter = &S.dr;
++    // a wide step's part sizes 2227 rows on every rank, so the twin's prefill takes it (cuda_engine.zig), as a tail:
++    // its split starts at prefill_rows + 256 rows, so `a` falls back to solo_rows, past the end, and both ranks BadChunk
++    try std.testing.expectEqual(len - start, try prompt_cuts.stepRows(len, &.{}, start, @min(len - start, fw.solo_rows + 1)));
++    try std.testing.expect(tailPairRa(start, len, fw.solo_rows, 2, true) == null and len <= start + fw.solo_rows);
++    try std.testing.expectEqual(@as(usize, 0), pairedRows(&e, start, len, null, null));
++    // and no mark at start + C (the cache's endpoint there trimmed or never asked): rank 0 must not step solo here
++    try std.testing.expect(!prompt_solo.at(&e, start, len, null, null));
++    const n = prompt_cuts.leaderRows(len, &.{}, start, false);
++    try std.testing.expectEqual(C, try prompt_cuts.stepRows(len, &.{}, start, @min(len - start, n + 1)));
++    e.pair = null; // no twin (TP=1, or TF_GLM_CHUNK_SOLO): the solo pass takes the step whole, as before
++    try std.testing.expect(prompt_solo.at(&e, start, len, null, null));
++}
+diff --git a/zig/src/families/glm/cuda_prompt_solo.zig b/zig/src/families/glm/cuda_prompt_solo.zig
+index 0c3395e..7ee7806 100644
+--- a/zig/src/families/glm/cuda_prompt_solo.zig
++++ b/zig/src/families/glm/cuda_prompt_solo.zig
+@@ -31,8 +31,10 @@ fn rowsAt(start: usize, len: usize) usize {
+ }
+ 
+ /// Rank 0's choice for the step at `start`; not beside what reads a chunk's rows, nor with request starts (cut there).
++/// Not beside a twin: every rank's twin takes a wide step as a pair (cuda_engine.zig), so pairedRows alone chooses
++/// them; a 2050-2303-row tail it declines would leave the twin's tail split no `a` (BadChunk on every rank).
+ pub fn at(e: *const Engine, start: usize, len: usize, from: ?engine.Resume, marks: ?engine.Marks) bool {
+-    if (e.bp.rows < fw.solo_rows or e.prompt_logprobs != null or e.prompt_profs[3] != null or e.cur.cuts.items.len > 0) return false;
++    if (e.pair != null or e.bp.rows < fw.solo_rows or e.prompt_logprobs != null or e.prompt_profs[3] != null or e.cur.cuts.items.len > 0) return false;
+     if (e.images) |v| if (v.rowCount() > 0) return false;
+     if (!takesTwo(start, len, if (marks) |m| m.at else &.{})) return false;
+     // a resumed step restores its kept state, and the rings' base, after this choice
