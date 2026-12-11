@@ -1,5 +1,17 @@
 # Changelog
 
+- **2026-12-11 (fix)** -- Engine patch `0096`: TP=2 paired prefill (`pair4096` / `tailPairRa` / `takesTwo`)
+  now checks prompt-cache marks across the full paired span `(start, start + ra + rb)` instead of only chunk `a`
+  `(start, start + ra]`. Previously, marks landing inside chunk `b` (for example, `2048` on a 2502-token prompt
+  split `1152 + 1350`, or `6144` inside a `2x4096` step) were silently skipped, leaving the TP=2 prompt cache
+  empty (`cached_tokens: 0`) on repeated prompts and multi-turn conversations. Verified live on 2x DGX Spark
+  (`spark5` + `spark6`, `tensorfold-glm53-spark:d9244d16f2dc`): 2502-token repeat hits `2048` cached tokens
+  (`1.061s -> 0.319s`), 6805-token tail hits `6144` (`2.395s -> 0.372s`), and 12492-token prompt hits `12288`
+  (`4.171s -> 0.225s`).
+
+- **2026-12-11 (fix)** -- `start-tp2.sh` / `scripts/config.sh`: stopped clobbering `MEMORY_RESERVE_GIB`,
+  `CONTEXT`, and `WORKER_WEIGHTS` overrides set in `scripts/local.sh` (or `.env` / exported env).
+
 - **2026-12-10 (fix)** -- Engine patch `0095`: TP=2 prefill deadlocked both GPUs on any prefill piece of
   exactly 127 rows (issue #5). `useBf16Part` chose a piece's BF16-vs-fp32 partial-exchange path from the
   calling rank's own row share (`canGlueZeroCopy` needs >= 64 rows), so a 127-row piece splitting 64/63
@@ -16,6 +28,10 @@
   `TF_GLM_PIECED_OVERLAP=0` is no longer needed. Live regression:
   `python3 scripts/tests/pieced_overlap_live.py --model <served-name>` checks forced and automatic
   `multiply(17,19)` calls directly against the server.
+
+- **2026-12-10** -- `TP=1` with paged KV now defaults to `KV_SHARE=2` (`TF_KV_SHARE=2`), keeping prompt
+  states' KV rows in the shared page pool instead of copying them into `PROMPT_CACHE_GIB=1` to remove
+  the ~91.5K-token copy-cache cliff on long agentic sessions (#2).
 
 - **2026-11-21** -- `L2PF` defaults to `1` and is always passed to the ranks: on TensorFold 1.3.0 an unset
   `TF_GLM_L2PF` means on for a GB10 (`cuda_l2pf.zig`), so every 1.3.0 start already prefetched and `L2PF=0` could not
