@@ -1,0 +1,268 @@
+diff --git a/zig/build/cuda.zig b/zig/build/cuda.zig
+index 27b55419c..9c3ccfd32 100644
+--- a/zig/build/cuda.zig
++++ b/zig/build/cuda.zig
+@@ -381,6 +381,7 @@ pub fn hostTests(b: *std.Build, draft_ids: *std.Build.Module, build_options: *st
+     const attn_ref = b.createModule(.{ .root_source_file = b.path("zig/tests/cuda/contract_attn.zig"), .target = host, .optimize = .debug, .imports = &.{.{ .name = "core", .module = mods.core }} });
+     step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = attn_ref })).step);
+     const glm = glmCuda(b, host, .debug, cuda, mods.core, mods.lanes, mods.heat, mods.api);
++    b.step("test-glm-prompt-shape-host", "GLM rank 0's prompt steps against every rank's refusals without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{ "glm prompt shape:", "a follower skips" } })).step);
+     b.step("test-glm-grants-host", "GLM CUDA head-cost policy without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{"shared head costs:"} })).step);
+     skip_drafts.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{"zero grant:"} })).step);
+     @import("glm_family_host.zig").steps(b, cuda, glm, mods, step);
+diff --git a/zig/src/families/glm/cuda.zig b/zig/src/families/glm/cuda.zig
+index af9ca6812..d25a2738c 100644
+--- a/zig/src/families/glm/cuda.zig
++++ b/zig/src/families/glm/cuda.zig
+@@ -48,6 +48,7 @@ pub const kv_host = @import("cuda_kv_host.zig");
+ pub const pdl = @import("cuda_pdl.zig");
+ 
+ test {
++    _ = @import("cuda_prompt_shape_test.zig");
+     _ = lane_costs;
+     _ = @import("cuda_formats_csf0_test.zig");
+     _ = @import("cuda_tile.zig");
+diff --git a/zig/src/families/glm/cuda_engine.zig b/zig/src/families/glm/cuda_engine.zig
+index 77aed71af..2cd055a3d 100644
+--- a/zig/src/families/glm/cuda_engine.zig
++++ b/zig/src/families/glm/cuda_engine.zig
+@@ -427,15 +427,25 @@ pub const Engine = struct {
+         return r.at;
+     }
+ 
++    /// The rows of a prompt step of `part_len` ids at `start` on every rank, or its refusal before any device work.
++    pub fn stepShape(e: *const Engine, part_len: usize, start: usize, len: usize) !usize {
++        const rows = try prompt_cuts.stepRows(len, e.cur.cuts.items, start, part_len);
++        if (rows > fw.prefill_rows and e.pair != null) {
++            _ = try prompt_pair.shape(e, part_len, start, len, rows);
++            return rows;
++        }
++        if (part_len != @min(len - start, rows + 1)) return error.BadChunk;
++        if (rows > fw.prefill_rows and !prompt_solo.allowed(e, start, rows)) return error.BadChunk;
++        return rows;
++    }
++
+     /// One chunk of a `len`-id prompt pass: `part` from `start` plus the next id; first token at the end, else null.
+     pub fn prefillChunk(e: *Engine, part: []const u32, start: usize, len: usize, from: ?Resume, cancel: ?Cancel, marks: ?Marks) !?u32 {
+         const split = e.index_split; // this step's alone
+         e.index_split = false;
+         if ((from != null or start == 0) and try e.prefillStart(len, from) != start) return error.BadChunk;
+-        const rows = try prompt_cuts.stepRows(len, e.cur.cuts.items, start, part.len);
++        const rows = try e.stepShape(part.len, start, len);
+         if (rows > fw.prefill_rows and e.pair != null) return prompt_pair.prefill(e, part, start, len, rows, cancel, marks, split);
+-        if (part.len != @min(len - start, rows + 1)) return error.BadChunk;
+-        if (rows > fw.prefill_rows and !prompt_solo.allowed(e, start, rows)) return error.BadChunk;
+         var one: [1]fw.Rank = undefined;
+         var f = e.view(&e.bp, &one);
+         f.index_split = split;
+diff --git a/zig/src/families/glm/cuda_follow.zig b/zig/src/families/glm/cuda_follow.zig
+index 8381e733f..91376d6f8 100644
+--- a/zig/src/families/glm/cuda_follow.zig
++++ b/zig/src/families/glm/cuda_follow.zig
+@@ -332,13 +332,18 @@ pub const Leader = struct {
+         try x.send(.{ .kind = @backingInt(Kind.cuts) }, starts);
+     }
+ 
++    /// Rank 0's rows for the prompt step at `start` of a `len`-id prompt: a pair, a solo pass, or to the next cut.
++    pub fn leaderStep(e: *const engine.Engine, len: usize, start: usize, alone: bool, from: ?engine.Resume, marks: ?engine.Marks) usize {
++        const pair_n = if (alone) prompt_pair.pairedRows(e, start, len, from, marks) else 0;
++        const wide = alone and pair_n == 0 and prompt_solo.at(e, start, len, from, marks);
++        return if (pair_n > 0) pair_n else prompt_cuts.leaderRows(len, e.cur.cuts.items, start, wide);
++    }
++
+     /// One prompt step on every rank (Engine.prefillChunk): to the next cut, or two if `alone` and solo or pair allow.
+     pub fn chunk(x: Leader, ids: []const u32, start: usize, alone: bool, from: ?engine.Resume, cancel: ?engine.Cancel, marks: ?engine.Marks) !Chunk {
+         if (start >= ids.len) return error.BadChunk;
+         try x.flush();
+-        const pair_n = if (alone) prompt_pair.pairedRows(x.e, start, ids.len, from, marks) else 0;
+-        const wide = alone and pair_n == 0 and prompt_solo.at(x.e, start, ids.len, from, marks);
+-        const n = if (pair_n > 0) pair_n else prompt_cuts.leaderRows(ids.len, x.e.cur.cuts.items, start, wide);
++        const n = leaderStep(x.e, ids.len, start, alone, from, marks);
+         const part = ids[start..@min(ids.len, start + n + 1)];
+         const split = sparse.splitAt(start, x.e.settings.index_split, x.e.share.world); // a paired step's chunks share it
+         try x.send(.{ .kind = @backingInt(Kind.chunk), .flags = x.rows() | @as(u32, @intFromBool(split)) << 1, .a = if (from) |r| r.id else 0, .seed = if (from) |r| r.at else 0, .depth = @intCast(start), .top_k = @intCast(ids.len) }, part);
+@@ -526,10 +531,7 @@ pub fn follow(e: *Engine, link: *Link) !void {
+                 defer e.gpa.free(ids);
+                 const from: ?engine.Resume = if (h.a != 0) .{ .id = h.a, .at = h.seed } else null;
+                 e.index_split = indexSplit(h);
+-                _ = e.prefillChunk(ids, h.depth, h.top_k, from, null, null) catch |err| switch (err) {
+-                    error.Cancelled => {},
+-                    else => return err,
+-                };
++                _ = e.prefillChunk(ids, h.depth, h.top_k, from, null, null) catch |err| if (!refusedBeforeWork(err)) return err;
+             },
+             .verify => try e.verify(step.ids, sampled[0..step.ids.len], 0),
+             .redraw => _ = try e.redrawFirst(@intCast(h.a), 0),
+@@ -707,3 +709,16 @@ test "flag 2 on a chunk splits its indexer rows across the ranks, beside flag 1'
+     try std.testing.expect(!indexSplit(.{ .kind = @backingInt(Kind.chunk), .flags = 1, .depth = 65536, .top_k = 70000 }));
+     try std.testing.expect(!indexSplit(.{ .kind = @backingInt(Kind.prefill), .flags = 2 }));
+ }
++
++/// A prompt step every rank refuses before device work: rank 0 ends that request alone, so a follower skips it too.
++pub fn refusedBeforeWork(err: anyerror) bool {
++    return switch (err) {
++        error.Cancelled, error.BadChunk, error.BadResume, error.PromptTooLong => true,
++        else => false,
++    };
++}
++
++test "a follower skips a prompt step every rank refused before any device work, and stops on anything else" {
++    for ([_]anyerror{ error.Cancelled, error.BadChunk, error.BadResume, error.PromptTooLong }) |err| try std.testing.expect(refusedBeforeWork(err));
++    for ([_]anyerror{ error.OutOfMemory, error.PeerGone, error.CudaError, error.TokenOutsideVocabulary }) |err| try std.testing.expect(!refusedBeforeWork(err));
++}
+diff --git a/zig/src/families/glm/cuda_prompt_pair.zig b/zig/src/families/glm/cuda_prompt_pair.zig
+index 14663b40b..cabc97174 100644
+--- a/zig/src/families/glm/cuda_prompt_pair.zig
++++ b/zig/src/families/glm/cuda_prompt_pair.zig
+@@ -128,8 +128,11 @@ pub fn pairedAt(e: *const Engine, start: usize, len: usize, from: ?engine.Resume
+     return pairedRows(e, start, len, from, marks) > 0;
+ }
+ 
+-/// Engine.prefillChunk of two chunks (`part`: both, then the next id): one pass, then each chunk's MTP rows and commit.
+-pub fn prefill(e: *Engine, part: []const u32, start: usize, len: usize, step_rows: usize, cancel: ?engine.Cancel, marks: ?engine.Marks, split: bool) !?u32 {
++/// A paired step's chunks: `ra` rows, then `rb`.
++pub const Shape = struct { ra: usize, rb: usize };
++
++/// The pair a step of `step_rows` at `start` takes on every rank; error.BadChunk refuses it before any device work.
++pub fn shape(e: *const Engine, part_len: usize, start: usize, len: usize, step_rows: usize) !Shape {
+     const no_img = if (e.images) |v| v.rowCount() == 0 else true;
+     const use_tail = step_rows > fw.solo_rows or (no_img and len - start <= fw.solo_rows and e.bp.rows >= fw.solo_rows and e.cur.st.ring_rows >= fw.pair4096_rows);
+     const ra: usize = if (use_tail)
+@@ -139,10 +142,20 @@ pub fn prefill(e: *Engine, part: []const u32, start: usize, len: usize, step_row
+     if (len <= start + ra or ra > e.bp.rows) return error.BadChunk;
+     const rb_max: usize = if (use_tail) fw.solo_rows else fw.prefill_rows;
+     const rb: usize = @min(len - start - ra, rb_max);
+-    const pair = if (e.pair) |*p| p else return error.BadChunk;
++    if (e.pair == null) return error.BadChunk;
+     const keep_from = len -| @as(usize, @intCast(dflash.WIN));
+-    if (rb < e.share.world or part.len != @min(len - start, ra + rb + 1) or (e.drafter != null and start + ra > keep_from) or e.prompt_logprobs != null) return error.BadChunk;
++    if (rb < e.share.world or part_len != @min(len - start, ra + rb + 1) or (e.drafter != null and start + ra > keep_from) or e.prompt_logprobs != null) return error.BadChunk;
+     if (!ringsAgreeFor(e.cur.st.base, e.cur.st.ring_rows, start, ra, rb)) return error.BadChunk; // pairedRows's rule, every rank
++    return .{ .ra = ra, .rb = rb };
++}
++
++/// Engine.prefillChunk of two chunks (`part`: both, then the next id): one pass, then each chunk's MTP rows and commit.
++pub fn prefill(e: *Engine, part: []const u32, start: usize, len: usize, step_rows: usize, cancel: ?engine.Cancel, marks: ?engine.Marks, split: bool) !?u32 {
++    const sh = try shape(e, part.len, start, len, step_rows);
++    const ra = sh.ra;
++    const rb = sh.rb;
++    const pair = &e.pair.?;
++    const keep_from = len -| @as(usize, @intCast(dflash.WIN));
+     if (marks) |m| if (start > 0 and std.mem.indexOfScalar(u32, m.at, @intCast(start)) != null) m.call(m.ctx, @intCast(start));
+     e.gate(cancel) catch |err| {
+         if (err == error.Cancelled) try snapshots.interrupted(e, marks, @intCast(start));
+diff --git a/zig/src/families/glm/cuda_prompt_shape_test.zig b/zig/src/families/glm/cuda_prompt_shape_test.zig
+new file mode 100644
+index 000000000..243ee6a73
+--- /dev/null
++++ b/zig/src/families/glm/cuda_prompt_shape_test.zig
+@@ -0,0 +1,96 @@
++//! Rank 0's prompt step against every rank's refusals (Leader.leaderStep, Engine.stepShape), without a device:
++//! a step rank 0 sends that the ranks then refuse stops the follower, and the pair with it.
++const std = @import("std");
++const fw = @import("cuda_forward.zig");
++const engine = @import("cuda_engine.zig");
++const types = @import("cuda_engine_types.zig");
++const dflash = @import("dflash.zig");
++const prompt_pair = @import("cuda_prompt_pair.zig");
++const Leader = @import("cuda_follow.zig").Leader;
++
++const Rig = struct {
++    pair: bool,
++    solo: bool = false,
++    drafter: bool,
++    bp_rows: usize,
++    ring: usize,
++};
++
++/// An engine with only the fields the step rules read: the rest stays undefined, as no device call is made.
++const Box = struct {
++    e: engine.Engine,
++    seq: types.Seq,
++    dr: dflash.Drafter,
++
++    fn init(b: *Box, r: Rig) void {
++        b.e = undefined;
++        b.seq = undefined;
++        b.seq.cuts = .empty;
++        b.seq.st = undefined;
++        b.seq.st.base = 0;
++        b.seq.st.ring_rows = r.ring;
++        b.seq.st.capacity = 1 << 21;
++        b.e.cur = &b.seq;
++        b.e.settings = .{ .pair = r.pair, .solo = r.solo };
++        b.e.pair = if (r.pair) @as(prompt_pair.Pair, undefined) else null;
++        b.e.pieces = undefined;
++        b.e.pieces.count = 4;
++        b.e.bp = undefined;
++        b.e.bp.rows = r.bp_rows;
++        b.e.share = undefined;
++        b.e.share.world = 2;
++        b.e.snaps = .empty;
++        b.e.images = null;
++        b.e.prompt_logprobs = null;
++        b.e.prompt_profs = @splat(null);
++        b.e.drafter = if (r.drafter) &b.dr else null;
++    }
++};
++
++/// Every step of one prompt from `start`: rank 0's rows, then every rank's check of the part it sent.
++fn walk(b: *Box, start0: usize, len: usize, alone: bool) !void {
++    var start = start0;
++    while (start < len) {
++        const base = b.e.cur.st.base;
++        if (start >= base + b.e.cur.st.ring_rows) b.e.cur.st.base = start - start % fw.prefill_rows;
++        const n = Leader.leaderStep(&b.e, len, start, alone, null, null);
++        const part_len = @min(len, start + n + 1) - start;
++        _ = b.e.stepShape(part_len, start, len) catch |err| {
++            std.debug.print("refused: start={d} len={d} left={d} rank0 rows={d} part={d}: {t}\n", .{ start, len, len - start, n, part_len, err });
++            return err;
++        };
++        start += @min(len - start, n);
++    }
++}
++
++fn sweep(r: Rig) !void {
++    var b: Box = undefined;
++    for ([_]usize{ 0, 8192, 65536, 139264 }) |at| {
++        for (1..3 * fw.pair4096_rows + 1) |left| {
++            for ([_]bool{ true, false }) |alone| {
++                b.init(r);
++                b.e.cur.st.base = at;
++                try walk(&b, at, at + left, alone);
++            }
++        }
++    }
++}
++
++test "glm prompt shape: TP=2 pair engine with DFlash2 (as served): rank 0 never sends a step the ranks refuse" {
++    try sweep(.{ .pair = true, .drafter = true, .bp_rows = fw.solo_rows, .ring = fw.pair4096_rows });
++}
++
++test "glm prompt shape: TP=2 pair engine without a drafter" {
++    try sweep(.{ .pair = true, .drafter = false, .bp_rows = fw.solo_rows, .ring = fw.pair4096_rows });
++}
++
++test "glm prompt shape: solo engine (no pair) with DFlash2" {
++    try sweep(.{ .pair = false, .solo = true, .drafter = true, .bp_rows = fw.solo_rows, .ring = fw.solo_rows });
++}
++
++test "glm prompt shape: the overnight crash: resumed at 139264 with 2052 rows left, alone" {
++    var b: Box = undefined;
++    b.init(.{ .pair = true, .drafter = true, .bp_rows = fw.solo_rows, .ring = fw.pair4096_rows });
++    b.e.cur.st.base = 139264;
++    try walk(&b, 139264, 141316, true);
++}
+diff --git a/zig/src/families/glm/cuda_prompt_solo.zig b/zig/src/families/glm/cuda_prompt_solo.zig
+index 0c3395ea7..cec510ba8 100644
+--- a/zig/src/families/glm/cuda_prompt_solo.zig
++++ b/zig/src/families/glm/cuda_prompt_solo.zig
+@@ -32,6 +32,8 @@ fn rowsAt(start: usize, len: usize) usize {
+ 
+ /// Rank 0's choice for the step at `start`; not beside what reads a chunk's rows, nor with request starts (cut there).
+ pub fn at(e: *const Engine, start: usize, len: usize, from: ?engine.Resume, marks: ?engine.Marks) bool {
++    // a pair engine runs any step past a chunk as a pair (Engine.stepShape), which refuses a solo pass's shape
++    if (e.pair != null) return false;
+     if (e.bp.rows < fw.solo_rows or e.prompt_logprobs != null or e.prompt_profs[3] != null or e.cur.cuts.items.len > 0) return false;
+     if (e.images) |v| if (v.rowCount() > 0) return false;
+     if (!takesTwo(start, len, if (marks) |m| m.at else &.{})) return false;
