@@ -1,5 +1,17 @@
 # Changelog
 
+- **2026-12-12 (fix)** -- Engine patch `0097`: at `TP=2` one prompt could stop both ranks with `BadChunk`. With no
+  other stream decoding and 2050–2303 rows left at a prompt step (a prompt-cache resume on the 8192 grid, or the last
+  step of a cold prompt of `8192*k + 2050..2303` tokens), rank 0 chose a wide solo step: `pair4096` (`0081`) gives the
+  prompt buffers 4096 rows and `prompt_solo.at` only checked that. `Engine.prefillChunk` runs every step past a chunk
+  as a pair on a pair engine, so `prompt_pair.prefill` refused the solo shape on every rank; rank 0 failed the request,
+  but the follower treated the refusal as fatal and `tp_watch` stopped rank 0 with it. `prompt_solo.at` now declines on
+  a pair engine (that step becomes 2048 rows plus the rest), and followers skip a prompt step every rank refused before
+  device work (`BadChunk`, `BadResume`, `PromptTooLong`), as they already did for `Cancelled`. Seen on 2x DGX Spark
+  (`tensorfold-glm53-spark:d9244d16f2dc`, DFlash2 on): four engine stops in one night at 2169, 2071 and 2052 rows left
+  after resumes at 65536, 106496 and 139264. `zig build test-glm-prompt-shape-host` (new, no GPU) walks every step of
+  resumed and cold prompts through the real step rules: 3 tests fail before the patch, all pass after.
+
 - **2026-12-11 (fix)** -- Engine patch `0096`: TP=2 paired prefill (`pair4096` / `tailPairRa` / `takesTwo`)
   now checks prompt-cache marks across the full paired span `(start, start + ra + rb)` instead of only chunk `a`
   `(start, start + ra]`. Previously, marks landing inside chunk `b` (for example, `2048` on a 2502-token prompt
