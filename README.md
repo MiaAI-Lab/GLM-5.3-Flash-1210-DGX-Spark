@@ -15,7 +15,7 @@
 
 Serves **GLM-5.3-Flash** from an EXL3 checkpoint on **1× or 2× NVIDIA DGX Spark** (GB10, `sm_121`, 128 GB unified memory per Spark, `TP=1` via `./start.sh` or `TP=2` over ConnectX-7 RoCE v2 + NFS via `./start-tp2.sh`) using TensorFold's native Zig/CUDA server (`tensorfold-native`), with FP8 paged KV cache, DFlash2 speculative decoding, and vision support.
 
-- **Engine:** [TensorFold](https://github.com/ashhart/TensorFold) commit `81de26f6` + **96 engine patches** ([patches/engine/](patches/engine/)), built in Docker with Zig `0.17.0` for `sm_121`.
+- **Engine:** [TensorFold](https://github.com/ashhart/TensorFold) commit `81de26f6` + **97 engine patches** ([patches/engine/](patches/engine/)), built in Docker with Zig `0.17.0` for `sm_121`.
 - **Dual-path EXL3 (`mcg` + `mul1`):** Automatically detects the loaded checkpoint's codebook at startup (`mcg` vs `mul1`) and dispatches dedicated GB10-tuned prefill, decode, L2 prefetch, and DFlash2 cost-table paths for each.
 - **Checkpoints (auto-downloaded from Hugging Face by default):**
   - `QUANT=2.5bpw` (default for both `TP=1` and `TP=2`): [`Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw`](https://huggingface.co/Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw) (`mul1` 2.5bpw routed experts + native 5/6-bit `mul1` EXL3 dense/attention/`lm_head`, ~94.8 GiB on disk, ~100.3 GiB in memory at `TP=1` / ~54.9 GiB per Spark at `TP=2`)
@@ -144,7 +144,7 @@ Any exported `TF_*` or `TENSORFOLD_*` variable (including `TENSORFOLD_API_KEY`) 
 
 ## Engine Patches (`patches/engine/`)
 
-96 patches applied cleanly to TensorFold `81de26f6` during `docker build`:
+97 patches applied cleanly to TensorFold `81de26f6` during `docker build`:
 
 - **0001–0054 (`mcg` GB10 stack):** FP8 paged KV, KDA/MLA/HC kernel fusions, L2 prefetch, DFlash2 drafter + concurrency-aware cost tables, prefill `shx`/`contig_xd`/`shared_to_ey`, solo `4096`-row prompt passes, tool-call guard, `EFFORT_LINE`, and `EXTRA_EOS`.
 - **0055–0058 (`mul1` dual-path foundation):** EXL3 `mul1` (half-step bitwidths such as `2.5 bpw`), native 5/6-bit `mul1` EXL3 dense/attention/shared/`lm_head` (`exl3_linear` + `exl3_pfdense`), GPU `glm_mm_qpack`, and runtime `mcg` vs `mul1` dispatch.
@@ -153,6 +153,7 @@ Any exported `TF_*` or `TENSORFOLD_*` variable (including `TENSORFOLD_API_KEY`) 
 - **0094 (`TP=2` overlap correctness):** MLA early pieces defer `absorb_q`; after the tail completes `q_b`, one full-range absorb produces valid queries. Fixes tool-call failures and 145–191 token prompt corruption while keeping dense, shared-expert, KDA and the other MLA overlap work enabled (issues #3, #6). `scripts/tests/pieced_overlap_live.py` is the live forced/automatic tool-call regression.
 - **0095 (`TP=2` pieced BF16-partial deadlock fix):** `useBf16Part` now decides BF16-vs-fp32 partial exchange on the smallest rank share (`n / world`) instead of the calling rank's own share, fixing the deterministic 127-row piece NCCL/RoCE deadlock where rank 0 (64 rows) chose BF16 and rank 1 (63 rows) chose fp32 (issue #5).
 - **0096 (`TP=2` paired prefill prompt-cache mark fix):** `pairedRows` (`tailPairRa` and non-tail `pair4096`) and `takesTwo` now check `hasMarkIn` across the full paired span `(start, start + ra + rb)` rather than only chunk `a` `(start, start + ra]`, fixing skipped prompt-cache checkpoints (`cached_tokens: 0`) on TP=2 prompts whose marks land in chunk `b`.
+- **0097 (`TP=2` pair engine never sends a solo step):** rank 0 chose a wide solo prompt step on a pair engine when 2050–2303 rows were left (a prompt-cache resume on the 8192 grid, or the last step of a cold prompt), because `pair4096` gives the prompt buffers 4096 rows while `prompt_solo.at` only checked buffer size. `Engine.prefillChunk` runs any step past a chunk as a pair, so every rank refused it with `BadChunk` and the follower's exit stopped both ranks. `prompt_solo.at` now declines on a pair engine; the followers skip a step that every rank refused before device work (`BadChunk`, `BadResume`, `PromptTooLong`) as they already do for `Cancelled`; `zig build test-glm-prompt-shape-host` walks every step of resumed and cold prompts (1–24576 rows left) through the real step rules.
 
 ## Logs & Troubleshooting
 
