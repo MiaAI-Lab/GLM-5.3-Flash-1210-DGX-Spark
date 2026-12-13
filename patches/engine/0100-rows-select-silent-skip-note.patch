@@ -1,0 +1,28 @@
+diff --git a/zig/src/core/rows_select.zig b/zig/src/core/rows_select.zig
+index 4fdaa41..d763985 100644
+--- a/zig/src/core/rows_select.zig
++++ b/zig/src/core/rows_select.zig
+@@ -25,10 +25,14 @@ fn chooseAt(s: *const pc.Store, prompt: []const u32, starts: []const u32, spans:
+     const from = if (have) |e| e.at else 0;
+     var out: Choice = .{};
+     var best_saved: f64 = 0;
++    var blocked: u32 = 0;
+     for (r.states.items, 0..) |*state, i| {
+         if (before) |at| if (state.at >= at) continue;
+-        if (r.blankBytes(state.at) > room) continue;
+         if (!r.matches(state, prompt, starts, spans)) continue;
++        if (r.blankBytes(state.at) > room) {
++            if (state.at > from) blocked = @max(blocked, state.at);
++            continue;
++        }
+         if (out.disk == null or state.at > r.states.items[out.disk.?].at) out.disk = i;
+         if (state.at <= from) continue;
+         if (before != null) {
+@@ -48,6 +52,7 @@ fn chooseAt(s: *const pc.Store, prompt: []const u32, starts: []const u32, spans:
+         out.disk = i;
+         out.read_seconds = readSeconds(r, i) orelse 0;
+     }
++    if (out.restore == null and blocked > 0) pc.note("a disk state of {d} tokens matching this prompt would not fit the cache's {d} MiB of room; {s}", .{ blocked, room >> 20, if (have != null) "resuming the state kept in RAM" else "prefilling from the start" });
+     return out;
+ }
+ 

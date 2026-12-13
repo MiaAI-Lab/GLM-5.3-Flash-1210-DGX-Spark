@@ -1,5 +1,13 @@
 # Changelog
 
+- **2026-12-13 (fix)** -- Engine patch `0100`: when the rows tier's room gates skipped a disk state the skip
+  was silent, so a cold prefill after an eviction showed no cause. `chooseAt` now tracks the largest
+  room-blocked state that matches the prompt and could have been a restore candidate (longer than the state
+  kept in RAM) and logs one `pc.note` line when nothing was selected for restore: the blocked size, the room
+  in MiB, and whether the request resumes the state kept in RAM or prefills from the start. Which states are
+  selected is unchanged; the room check now runs after the prompt match so a non-matching state is not counted
+  as blocked.
+
 - **2026-12-13 (fix)** -- Engine patch `0099`: two room gates in the rows tier killed every disk candidate
   for a family that declares a spare hook but no trim hook, so a matching disk state was silently never read
   back. GLM CUDA is such a family (it declares `snap_spare`, no `snap_trim`): its snapshot pool is sized to
