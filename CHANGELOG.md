@@ -1,5 +1,27 @@
 # Changelog
 
+- **2026-12-13 (fix)** -- Engine patch `0100`: when the rows tier's room gates skipped a disk state the skip
+  was silent, so a cold prefill after an eviction showed no cause. `chooseAt` now tracks the largest
+  room-blocked state that matches the prompt and could have been a restore candidate (longer than the state
+  kept in RAM) and logs one `pc.note` line when nothing was selected for restore: the blocked size, the room
+  in MiB, and whether the request resumes the state kept in RAM or prefills from the start. Which states are
+  selected is unchanged; the room check now runs after the prompt match so a non-matching state is not counted
+  as blocked.
+
+- **2026-12-13 (fix)** -- Engine patch `0099`: two room gates in the rows tier killed every disk candidate
+  for a family that declares a spare hook but no trim hook, so a matching disk state was silently never read
+  back. GLM CUDA is such a family (it declares `snap_spare`, no `snap_trim`): its snapshot pool is sized to
+  the prompt-cache budget, so pool free mirrors the budget headroom; `capacity` counted no kept entry as
+  reclaimable while charging the pool's free as a fixed cost, leaving room 0 at steady state, and the restore
+  loop's fit check subtracted the pool's free from the budget room, so no eviction could ever satisfy it.
+  Eviction frees both sides: `Store.remove` drops the entry's bytes from `held`, and the family's drop returns
+  the lease pages to the pool. The patch counts unprotected kept entries as reclaimable, caps the candidate
+  room by what the pool can supply after eviction, and checks fit pool-side against the pool's spare.
+  Families with no spare hook, or with a trim hook, keep the old formulas. The disk tier that exercises this
+  end-to-end on GLM CUDA ships with the open `--learn-conversations` port (#15); on a base without it the
+  gates are still wrong for any spare-no-trim family that reaches the rows disk tier. A host test fills a
+  budget-mirroring pool with kept states and reads a disk state back; it fails without the patch.
+
 - **2026-12-11 (fix)** -- Engine patch `0096`: TP=2 paired prefill (`pair4096` / `tailPairRa` / `takesTwo`)
   now checks prompt-cache marks across the full paired span `(start, start + ra + rb)` instead of only chunk `a`
   `(start, start + ra]`. Previously, marks landing inside chunk `b` (for example, `2048` on a 2502-token prompt

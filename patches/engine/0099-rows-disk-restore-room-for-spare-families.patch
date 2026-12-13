@@ -1,0 +1,88 @@
+diff --git a/zig/src/core/rows_pool_select_test.zig b/zig/src/core/rows_pool_select_test.zig
+index b15e756..4876814 100644
+--- a/zig/src/core/rows_pool_select_test.zig
++++ b/zig/src/core/rows_pool_select_test.zig
+@@ -86,3 +86,47 @@ test "restore selection: pooled buffers trim only when supported and never steal
+         s.release(borrowed);
+     }
+ }
++test "restore selection: a budget-mirroring pool reads a disk state back when kept states fill the budget" {
++    var tmp = t.tmpDir(.{});
++    defer tmp.cleanup();
++    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
++    defer a.free(dir);
++    var prompt: [64]u32 = undefined;
++    for (&prompt, 0..) |*token, i| token.* = @intCast(100 + i);
++    const rules: pc.Rules = .{ .min_prompt = 0, .min_gap = 1, .lookahead = 1 };
++    {
++        var f: Fake = .{ .gpa = a, .at = 20, .sum = fresh(prompt[0..20]) };
++        var table = f.pooled().vtable.*;
++        table.rows = &Image.api;
++        const family: pc.Snapshots = .{ .ptr = &f, .vtable = &table };
++        const r = try rows.Rows.open(a, family, options(dir));
++        defer r.deinit();
++        var s = pc.Store.init(a, family, rules, 240);
++        defer s.deinit();
++        s.disk = r;
++        try t.expect(s.keep(&prompt, 20, null, &.{}, &.{}));
++        while (rows.write.step(r)) {}
++        try t.expectEqual(@as(usize, 1), r.states.items.len);
++    }
++    var f: Fake = .{ .gpa = a, .at = 5, .sum = fresh(prompt[0..5]) };
++    var table = f.pooled().vtable.*;
++    table.rows = &Image.api;
++    table.trim = null;
++    const family: pc.Snapshots = .{ .ptr = &f, .vtable = &table };
++    const r = try rows.Rows.open(a, family, options(dir));
++    defer r.deinit();
++    var s = pc.Store.init(a, family, rules, 240);
++    defer s.deinit();
++    try t.expect(s.keep(&prompt, 5, null, &.{}, &.{}));
++    f.at = 7;
++    f.sum = fresh(prompt[0..7]);
++    try t.expect(s.keep(&prompt, 7, null, &.{}, &.{}));
++    f.spare_bytes = s.budget - s.held;
++    s.disk = r;
++    const status = rows.read.resumable(&s, &prompt, &.{}, &.{});
++    try t.expect(status.from == .disk and status.disk == 20);
++    const restored = rows.read.recall(&s, &prompt, 64, &.{}, &.{}, null).?;
++    try t.expectEqual(@as(u32, 20), restored.at);
++    try t.expectEqual(@as(u64, 1), s.counts.evicted);
++    try t.expect(s.held + s.spare() <= s.budget);
++}
+diff --git a/zig/src/core/rows_read.zig b/zig/src/core/rows_read.zig
+index 244367d..5526912 100644
+--- a/zig/src/core/rows_read.zig
++++ b/zig/src/core/rows_read.zig
+@@ -169,7 +169,9 @@ fn ready(s: *const pc.Store, bytes: u64) bool {
+     if (s.held > s.budget or s.entries.items.len >= s.most) return false;
+     const room = s.budget - s.held;
+     const spare = s.spare();
+-    return spare <= room and bytes <= room - spare;
++    if (spare > room) return false;
++    if (s.family.vtable.spare != null and s.family.vtable.trim == null) return bytes <= spare;
++    return bytes <= room - spare;
+ }
+ 
+ /// How much of a prompt the server resumes, and from where, with the estimated wait for the rest.
+diff --git a/zig/src/core/rows_select.zig b/zig/src/core/rows_select.zig
+index d6ac457..4fdaa41 100644
+--- a/zig/src/core/rows_select.zig
++++ b/zig/src/core/rows_select.zig
+@@ -54,13 +54,13 @@ fn chooseAt(s: *const pc.Store, prompt: []const u32, starts: []const u32, spans:
+ fn capacity(s: *const pc.Store, have: ?*pc.Entry) ?u64 {
+     var reclaimable: u64 = 0;
+     var protected: usize = 0;
+-    const f = s.family.vtable;
+     for (s.entries.items) |e| {
+-        if (e == have or e.borrowers > 0) protected += 1 else if (f.spare == null or f.trim != null) {
++        if (e == have or e.borrowers > 0) protected += 1 else {
+             reclaimable +|= e.bytes;
+         }
+     }
+-    const fixed = (s.held -| reclaimable) +| if (f.trim == null) s.spare() else 0;
++    var fixed = s.held -| reclaimable;
++    if (s.family.vtable.spare != null and s.family.vtable.trim == null) fixed = @max(fixed, s.budget -| s.spare() -| reclaimable);
+     if (protected >= s.most or fixed > s.budget) return null;
+     return s.budget - fixed;
+ }
