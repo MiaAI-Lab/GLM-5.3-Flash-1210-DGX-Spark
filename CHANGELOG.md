@@ -1,3 +1,4 @@
+- **2026-12-16 (engine bump)** -- Updated `TF_REF` from `81de26f6` (TensorFold 1.3.0-era) to `d3229b7fd6` (**v1.4.3**, released 2026-12-14). Validated on GB10 Spark hardware: a 4-node TP=4 production lane (oracle decode bit-identical to the 1.3.10-era baseline, 9/9 passage outputs identical to the prior fork build, 1964 tok/s @143k prefill, 1M context, learn store live under real traffic) and a TP=1 smoke on this recipe's full flag set (`LEARN_GIB`, `KV_SHARE=0`, DFlash2, 512K, PARALLEL=6) -- the GLM disk-store whitelist gap (issues #14, #20) is fixed upstream in v1.4.3. Patch stack triaged against the v1.4.3 tree: 96 of 98 patches no longer apply (absorbed upstream or superseded); `0019` and `0026` still apply cleanly and are retained. Rebuild + smoke of the patch-included image recommended before merge.
 # Changelog
 
 - **2026-12-11 (fix)** -- Engine patch `0096`: TP=2 paired prefill (`pair4096` / `tailPairRa` / `takesTwo`)
