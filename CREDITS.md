@@ -7,7 +7,7 @@ work below. Licence terms and required notices are in [NOTICE.md](NOTICE.md); th
 
 **[TensorFold](https://github.com/ashhart/TensorFold)** by Ash Hart and its contributors: the inference engine, native Zig/CUDA
 server, EXL3 kernels, speculative verification, and OpenAI-compatible API. This repository does not contain the engine. Its build
-fetches TensorFold at commit `81de26f6` (`81de26f649677aa72ae0034d4af6e010cd947038`) and applies the 58 patches in
+fetches TensorFold at commit `d3229b7fd6 (v1.4.3)` (`d3229b7fd64c3769e53cc522c8f2124f96a31712`) and applies the 2 retained patches in
 `patches/engine/` (`0001`–`0058`). TensorFold's own [README](https://github.com/ashhart/TensorFold#readme) and
 [third-party notices](https://github.com/ashhart/TensorFold/blob/main/THIRD_PARTY_NOTICES.md) list its contributors and sources.
 

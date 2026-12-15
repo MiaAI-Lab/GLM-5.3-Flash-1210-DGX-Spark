@@ -15,7 +15,7 @@
 
 Serves **GLM-5.3-Flash** from an EXL3 checkpoint on **1× or 2× NVIDIA DGX Spark** (GB10, `sm_121`, 128 GB unified memory per Spark, `TP=1` via `./start.sh` or `TP=2` over ConnectX-7 RoCE v2 + NFS via `./start-tp2.sh`) using TensorFold's native Zig/CUDA server (`tensorfold-native`), with FP8 paged KV cache, DFlash2 speculative decoding, and vision support.
 
-- **Engine:** [TensorFold](https://github.com/ashhart/TensorFold) commit `81de26f6` + **96 engine patches** ([patches/engine/](patches/engine/)), built in Docker with Zig `0.17.0` for `sm_121`.
+- **Engine:** [TensorFold](https://github.com/ashhart/TensorFold) commit `d3229b7fd6` (**v1.4.3**, released 2026-12-14) + **2 retained engine patches (0019, 0026)** ([patches/engine/](patches/engine/)), built in Docker with Zig `0.17.0` for `sm_121`.
 - **Dual-path EXL3 (`mcg` + `mul1`):** Automatically detects the loaded checkpoint's codebook at startup (`mcg` vs `mul1`) and dispatches dedicated GB10-tuned prefill, decode, L2 prefetch, and DFlash2 cost-table paths for each.
 - **Checkpoints (auto-downloaded from Hugging Face by default):**
   - `QUANT=2.5bpw` (default for both `TP=1` and `TP=2`): [`Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw`](https://huggingface.co/Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw) (`mul1` 2.5bpw routed experts + native 5/6-bit `mul1` EXL3 dense/attention/`lm_head`, ~94.8 GiB on disk, ~100.3 GiB in memory at `TP=1` / ~54.9 GiB per Spark at `TP=2`)
@@ -144,7 +144,7 @@ Any exported `TF_*` or `TENSORFOLD_*` variable (including `TENSORFOLD_API_KEY`) 
 
 ## Engine Patches (`patches/engine/`)
 
-96 patches applied cleanly to TensorFold `81de26f6` during `docker build`:
+2 retained patches apply cleanly to v1.4.3; 96 were absorbed upstream or superseded (96 were against the old pin) to TensorFold `81de26f6` during `docker build`:
 
 - **0001–0054 (`mcg` GB10 stack):** FP8 paged KV, KDA/MLA/HC kernel fusions, L2 prefetch, DFlash2 drafter + concurrency-aware cost tables, prefill `shx`/`contig_xd`/`shared_to_ey`, solo `4096`-row prompt passes, tool-call guard, `EFFORT_LINE`, and `EXTRA_EOS`.
 - **0055–0058 (`mul1` dual-path foundation):** EXL3 `mul1` (half-step bitwidths such as `2.5 bpw`), native 5/6-bit `mul1` EXL3 dense/attention/shared/`lm_head` (`exl3_linear` + `exl3_pfdense`), GPU `glm_mm_qpack`, and runtime `mcg` vs `mul1` dispatch.
