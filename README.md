@@ -22,6 +22,27 @@ Serves **GLM-5.3-Flash** from an EXL3 checkpoint on **1× or 2× NVIDIA DGX Spar
   - `QUANT=4bpw` (`TP=2` only): [`Mia-AiLab/GLM-5.3-Flash-EXL3-v2-4bpw`](https://huggingface.co/Mia-AiLab/GLM-5.3-Flash-EXL3-v2-4bpw) (`mul1` 4bpw routed experts + native 5/6-bit `mul1` EXL3 dense/attention/`lm_head`, ~150 GiB on disk, ~81.4 GiB per Spark at `TP=2`)
   - Optional: `MODEL_SOURCE=local` with `MODEL_DIR`
 
+## Spark Swapper's fork
+
+This branch (`spark-swapper-stability`, on `ccfc2be6`) is the recipe as [Spark Swapper](https://github.com/gnubyte/DGX-Spark-Swapper) runs it on a single Spark. A box serving one agent (prompts of 134K-158K tokens, mostly cached) went down hard after 15-35 minutes: no OOM-killer line, no thermal line, the journal simply ends, and the old memory guard never fired. With the old `4.5 GiB` reserve the host kept only about `4 GiB` free. The cause is not proven (a memory spike faster than the guard, a thermal or power cut, or a GB10 firmware fault), so these changes do two things: they give a spike room and something that can still act while the box thrashes, and they make the next crash leave evidence on disk. Nothing here touches `docker/` or `patches/engine/`, so the image tag (`tf.patches`, `d9244d16f2dc` at the defaults) and a built image stay as they were. All defaults below are `TP=1`; `TP=2` keeps its earlier values unless noted.
+
+| Change | Variable (default at `TP=1`) | Why |
+| :--- | :--- | :--- |
+| Larger host reserve | `MEMORY_RESERVE_GIB=7` (was `4.5`; `TP=2` stays `6.5`) | Unified memory: CUDA allocations come out of system RAM and cannot be swapped, so the engine's reserve is all the host has for a burst. Costs ~2.5 GiB of KV pool (see the table below). |
+| Memory guard rewritten ([scripts/memguard.sh](scripts/memguard.sh)) | `MEMGUARD=1`, `MEMGUARD_INTERVAL_S=1`, `MEMGUARD_PANIC_GIB=2`, `MEMGUARD_FLOOR_GIB=3.5`, `MEMGUARD_HOLD_S=2`, `MEMGUARD_PSI_FULL=25` (`0`: no PSI test) | The old guard forked `docker`, `awk` and `python3` every 2 s and stopped the server gracefully (25-60 s); a thrashing box has neither. The new loop runs bash builtins only (no program per tick), counts memory as the engine does (MemAvailable plus parked per-CPU pages) and reads PSI. One sample under the panic floor, or the floor or PSI `full avg10` held for the hold, SIGKILLs the container's init (then `docker kill`), then runs `./stop.sh` to archive the logs. `memguard.log` holds the reason and a copy of `/proc/meminfo` and `/proc/pressure/memory`. One guard at a time (`.state/memguard.pid`); `./start.sh` on a running server starts it again if it died, and `./stop.sh` ends it. `TP=2` keeps its two-Spark loop (`2.5 GiB` / `4 s` / `2 s`). |
+| Evidence that survives a crash | `LOG_DIR/memguard-samples.log`, `MEMGUARD_SAMPLE_S=5`, `MEMGUARD_SAMPLES_KB=8192` | A line every 5 s, and every second under twice the floor: time (UTC), available and MemAvailable KiB, parked KiB, PSI `some`/`full avg10`, the hottest thermal zone and the ACPI fans' rpm (both `0` on a running box is the GB10 fan-controller fault). Outside the run directory, so `./stop.sh` keeps it; moved to `.1` past 8 MiB. Appends are not fsync'd, so the kernel's writeback delay can still lose the last seconds. |
+| OOM killer picks the engine | `--oom-score-adj 1000` on every rank | If the kernel's OOM killer runs, the engine (much of whose memory is CUDA memory its RSS may not show) goes first instead of `sshd` or `dockerd`. |
+| Optional cgroup limit | `CONTAINER_MEMORY_GIB=` (empty: none; `auto`: MemTotal less `CONTAINER_MEMORY_HOST_GIB=5`; or GiB) | `--memory`/`--memory-swap` for the container. Untested on GB10: whether the driver charges CUDA memory to the cgroup is not known. |
+| Video budget | `VIDEO_TOKENS=4096` (`16384`, the engine's default, elsewhere) | `--vision-video-tokens` with `WITH_VIDEO=1` (`64` with `WITH_VIDEO=0`, as before): a video's frames take scratch from the same pool as the KV pages. |
+| Admission cap | `MAX_INFLIGHT=PARALLEL+2` (`6`; `0`: no cap, the default elsewhere) | `--max-inflight`: requests past it get HTTP 429 before their body is read, so a burst cannot queue more prompts than the box holds. |
+| Heat wait | `TF_HEAT_HIGH=90`, `TF_HEAT_LOW=82` (empty or `0`: off, the default elsewhere) | Before each prompt chunk the engine waits while the hottest thermal zone is over 90 C, until it is at or under 82 C. The GB10's only trip point is critical (~104 C) and its fans are the embedded controller's, not Linux's. |
+| Engine PSI governor | `MEMORY_PRESSURE=1` (`TENSORFOLD_MEMORY_PRESSURE=1`; `0`: off, the default elsewhere) | Under memory pressure the engine admits one stream, keeps no new prompt states and sheds its prompt cache; at PSI `full avg10 >= 10` it refuses new requests with 503 until it eases. |
+| Optional CPU pinning | `CPUSET=` (empty: every core) | `--cpuset-cpus`, e.g. the GB10's efficiency cores after checking `lscpu`, so the host keeps the performance cores. Untested here. |
+
+Every new setting is in the context-fit key, so a change probes the window again. Tests: `scripts/tests/memguard-guard.sh` (the guard on a planted `/proc`), `scripts/tests/stability-config.sh` (the defaults and the flags) and `scripts/tests/memguard-detached.sh`.
+
+A separate GB10 firmware fault can also look like trouble here: after the kernel writes the hardware clock, or after a warm reboot 10-30 s after a long GPU load, the embedded controller's thermal task can fail to restart, leaving the SoC at a ~20 W fail-safe and the GPU near 611 MHz until AC power is removed for a few minutes. Its signs are both fans reading `0` rpm on a running box (`cat /sys/bus/acpi/devices/PNP0C0B:0*/fan_speed_rpm`, also in the samples log) and boots ~1.5x slower (`systemd-analyze`). Give the box a minute or two of idle after heavy GPU work before a reboot.
+
 ## Quick Start
 
 ```sh
@@ -102,14 +123,16 @@ VRAM and system RAM share one 128 GB unified LPDDR5X pool per Spark. The engine 
 
 | Mode / Quant | Model / Spark | Max Context (per request) | Max Concurrent (`PARALLEL`) | Total Shared FP8 KV Pool | Prompt Cache / Reserve |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| **`TP=1` · `2.5bpw`** (`./start.sh`) | `100.29 GiB` | **`768K`** (`786,432`) | **4 streams** (`638 MiB` fixed/stream) | **`~806K` tokens** (`1,574` pages · `5.22 GiB`) | `1.0 GiB` / `4.5 GiB` |
+| **`TP=1` · `2.5bpw`** (`./start.sh`) | `100.29 GiB` | **`768K`** (`786,432`)\* | **4 streams** (`638 MiB` fixed/stream) | **`~806K` tokens** (`1,574` pages · `5.22 GiB`)\* | `1.0 GiB` / `7 GiB` |
 | **`TP=2` · `2.5bpw`** (`./start-tp2.sh`) | `54.86 GiB` | **`1M`** (`1,048,576`) | **4 streams** (`431 MiB` fixed/stream; 4× full `1M`) | **`4.20M` tokens** (`8,196` pages · `27.20 GiB`) | `5.0 GiB` / `6.5 GiB` |
 | **`TP=2` · `4bpw`** (`QUANT=4bpw ./start-tp2.sh`) | `81.44 GiB` | **`1M`** (`1,048,576`) | **4 streams** (`455 MiB` fixed/stream; 2× full `1M`) | **`2.77M` tokens** (`5,415` pages · `17.97 GiB`) | `5.0 GiB` / `6.5 GiB` |
+
+\* Measured at the earlier `4.5 GiB` reserve. At `7 GiB` the pool is about `2.5 GiB` (~750 pages, ~385K tokens) smaller, so `CONTEXT=auto` should settle somewhere near `380K`-`420K` after one refused start a boot (estimated, not measured); set `CONTEXT` to skip the probe, or `MEMORY_RESERVE_GIB=4.5` for the old window.
 
 - **Prompt cache (`CACHE_FIRST=1`, `KV_SHARE=2` on `TP=1`):** Reserves `PROMPT_CACHE_GIB` (`1.0 GiB` at `TP=1`, `5.0 GiB` at `TP=2`) on device before sizing KV windows. With `KV_SHARE=2` (`TF_KV_SHARE=2`), kept prompts reference pages directly in the shared KV pool while only their fixed recurrent snapshot (`~438 MiB` per state) counts against `PROMPT_CACHE_GIB`—avoiding the ~91.5K-token copy-cache cliff where `438 MiB + 6.80 KiB/tok` exceeds `1024 MiB`. For 3–4 heavy concurrent agent streams at `TP=1`, set `KV_SHARE=4` with `PROMPT_CACHE_GIB=2` (`~1.4 GiB` of KV pool pages); set `KV_SHARE=0` to revert to copy-based caching.
 - **Host tier (`HOST_CACHE_GIB=0`):** Kept off on GB10 because host RAM and GPU memory are the same physical LPDDR5X pool.
 - **Disk prompt cache (`LEARN_GIB=0`):** Set e.g. `LEARN_GIB=30` to persist prompt states under `CACHE_DIR/learn` across evictions/restarts.
-- **Memory guard (`MEMGUARD=1`):** Monitors available RAM every `2s` on active Spark(s) and runs `./stop.sh` if any stays below `2.5 GiB` for `4s` to prevent OS OOM hangs.
+- **Memory guard (`MEMGUARD=1`):** At `TP=1`, [scripts/memguard.sh](scripts/memguard.sh) checks every `1s` with bash builtins only and SIGKILLs the container under `2 GiB` at once, or under `3.5 GiB` or at PSI `full avg10 >= 25` held `2s`, then archives the logs; it writes `logs/memguard-samples.log` (see [Spark Swapper's fork](#spark-swappers-fork)). At `TP=2` it samples both Sparks every `2s` and runs `./stop.sh` if one stays below `2.5 GiB` for `4s`.
 
 ## Configuration
 
@@ -126,7 +149,15 @@ Settings load in order: [scripts/config.sh](scripts/config.sh) defaults < `.env`
 | `CONTEXT` | `auto` | `auto` (up to `786432` at `TP=1`, `1048576` at `TP=2`) or explicit token cap |
 | `KV` / `KV_PAGES` | `fp8` / `on` | Shared FP8 KV page pool |
 | `DENSE` / `HEAD` | `q8` / `q8` (`TP=1`) or `bf16` (`TP=2`) | Quantization for BF16 dense/head linears (native EXL3 dense/head stays native EXL3) |
-| `MEMORY_RESERVE_GIB` | `4.5` (`TP=1`) / `6.5` (`TP=2`) | Memory reserved for OS/host |
+| `MEMORY_RESERVE_GIB` | `7` (`TP=1`) / `6.5` (`TP=2`) | Memory reserved for OS/host |
+| `MEMGUARD_PANIC_GIB` / `MEMGUARD_FLOOR_GIB` / `MEMGUARD_HOLD_S` / `MEMGUARD_INTERVAL_S` | `2` / `3.5` / `2` / `1` (`TP=1`); floor `2.5`, hold `4`, interval `2` (`TP=2`) | Memory guard thresholds (`MEMGUARD=0` turns it off) |
+| `MEMGUARD_PSI_FULL` | `25` | `TP=1` guard: PSI memory `full avg10` percent held `MEMGUARD_HOLD_S` fires it (`0` = off) |
+| `VIDEO_TOKENS` | `4096` (`TP=1`) / `16384` | `--vision-video-tokens` with `WITH_VIDEO=1` |
+| `MAX_INFLIGHT` | `PARALLEL+2` (`TP=1`) / `0` | `--max-inflight` (HTTP 429 past it; `0` = no cap) |
+| `TF_HEAT_HIGH` / `TF_HEAT_LOW` | `90` / `82` (`TP=1`) / empty | Engine waits before a prompt chunk while the hottest zone is over HIGH, until LOW (empty or `0` = off) |
+| `MEMORY_PRESSURE` | `1` (`TP=1`) / `0` | `TENSORFOLD_MEMORY_PRESSURE=1`: the engine's PSI governor |
+| `CONTAINER_MEMORY_GIB` | empty | `--memory`/`--memory-swap` GiB, `auto` = MemTotal less `CONTAINER_MEMORY_HOST_GIB` (`5`) |
+| `CPUSET` | empty | `--cpuset-cpus` for the engine's container |
 | `PROMPT_CACHE_GIB` | `1` (`TP=1`) / `5` (`TP=2`) | Device prompt cache budget in GiB (`CACHE_FIRST=1`; holds recurrent snapshots when `KV_SHARE>0`) |
 | `KV_SHARE` | `2` (`TP=1`) / `0` (`TP=2`) | Prompt states kept over the shared KV page pool (`TF_KV_SHARE`); avoids the ~91.5K `1 GiB` copy-cache cliff (`0` = off; use `4` with `PROMPT_CACHE_GIB=2` for 4 concurrent sessions) |
 | `PREFILL_SHARE` | `0.68` | Prefill share when decoding runs concurrently (`1` = no decode interleaving) |
@@ -140,7 +171,7 @@ Settings load in order: [scripts/config.sh](scripts/config.sh) defaults < `.env`
 | `W8A8` | `0` | Off by default (int8 prompt activations reduce accuracy) |
 | `PORT` / `HOST` | `8888` / `0.0.0.0` | API listen address and port |
 
-Any exported `TF_*` or `TENSORFOLD_*` variable (including `TENSORFOLD_API_KEY`) is forwarded into the container.
+Any exported `TF_*` or `TENSORFOLD_*` variable (including `TENSORFOLD_API_KEY`) is forwarded into the container, except the names the recipe sets itself (among them `TF_HEAT_HIGH`, `TF_HEAT_LOW` and `TENSORFOLD_MEMORY_PRESSURE`, which come from the variables above).
 
 ## Engine Patches (`patches/engine/`)
 
@@ -157,7 +188,7 @@ Any exported `TF_*` or `TENSORFOLD_*` variable (including `TENSORFOLD_API_KEY`) 
 ## Logs & Troubleshooting
 
 - **Logs:** `logs/current/rank0.log` (archived on `./stop.sh` to `logs/glm53-spark-*.tar.gz`, keeping the newest 10).
-- **Container OOM / `memguard`:** Raise `MEMORY_RESERVE_GIB`, lower `CONTEXT` or `PARALLEL`, or set `VISION=0`.
+- **Container OOM / `memguard`:** Raise `MEMORY_RESERVE_GIB`, lower `CONTEXT` or `PARALLEL`, or set `VISION=0`. The guard's reason and the memory it saw are in the archived `memguard.log`; the minutes before (and before a crash) are in `logs/memguard-samples.log`.
 - **Raw `<tool_call>` text in agent replies:** Export `TF_TOOL_CALL_GUARD=1` in `scripts/local.sh` and `./start.sh restart`.
 - **Long-context (>300K) retrieval with thinking off:** Pass `enable_thinking: true` on the request or set `THINKING=1`.
 - **Sustained long-context thermals on DGX Spark:** GB10 decode is LPDDR5X-bandwidth bound, so capping the GPU boost clock with `sudo nvidia-smi -pm 1 && sudo nvidia-smi -lgc 300,2200` (or `2000`) cuts peak prefill power (`-29%` to `-45%`) and ACPI SoC temps (`-9 °C` to `-18 °C`) with virtually zero decode `tok/s` impact (`+5%` to `+12%` on cold prefills only).

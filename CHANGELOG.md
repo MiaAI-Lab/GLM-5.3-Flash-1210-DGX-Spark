@@ -1,5 +1,29 @@
 # Changelog
 
+- **2026-12-16 (Spark Swapper's fork, `TP=1`)** -- Single-Spark stability after a box serving one agent went down hard
+  after 15-35 minutes (no OOM-killer or thermal line, the old guard silent, ~4 GiB free at the `4.5 GiB` reserve). No
+  change to `docker/` or `patches/engine/`: the image tag (`d9244d16f2dc` at the defaults) is unchanged, so no rebuild.
+  - `MEMORY_RESERVE_GIB` defaults to `7` at `TP=1` (was `4.5`): room for a burst on unified memory, at ~2.5 GiB of KV
+    pool (`CONTEXT=auto` probes the smaller window; the fit key changes).
+  - The `TP=1` memory guard is now `scripts/memguard.sh`, a loop of bash builtins only, so it still runs while the box
+    thrashes: every `MEMGUARD_INTERVAL_S=1` it counts MemAvailable plus parked per-CPU pages (scripts/memavail.sh's
+    rule) and reads PSI; under `MEMGUARD_PANIC_GIB=2` once, or under `MEMGUARD_FLOOR_GIB=3.5` or at PSI `full avg10 >=
+    MEMGUARD_PSI_FULL=25` held `MEMGUARD_HOLD_S=2`, it records why (with `/proc/meminfo` and `/proc/pressure/memory`) in
+    `memguard.log`, SIGKILLs the container's init (`docker kill` if refused) and runs `./stop.sh` to archive the logs.
+    A pidfile (`STATE_DIR/memguard.pid`) keeps one guard; `./start.sh` on a running server now starts it too, and
+    `./stop.sh` ends it. `TP=2` keeps its two-Spark loop and defaults (`2.5` / `4` / `2`).
+  - `LOG_DIR/memguard-samples.log`: every `MEMGUARD_SAMPLE_S=5` (every tick under twice the floor) the time, available,
+    MemAvailable, parked, PSI some/full avg10, the hottest thermal zone and the ACPI fans; kept by `./stop.sh`, moved to
+    `.1` past `MEMGUARD_SAMPLES_KB=8192`.
+  - `docker run --oom-score-adj 1000` on every rank, so the kernel's OOM killer takes the engine first. Optional
+    `CONTAINER_MEMORY_GIB` (empty; `auto` = MemTotal less `CONTAINER_MEMORY_HOST_GIB=5`) sets `--memory`/`--memory-swap`;
+    optional `CPUSET` sets `--cpuset-cpus`. Both untested on GB10.
+  - At `TP=1`: `VIDEO_TOKENS=4096` (`--vision-video-tokens`; `16384` elsewhere), `MAX_INFLIGHT=PARALLEL+2`
+    (`--max-inflight`, 429 past it), `TF_HEAT_HIGH=90` / `TF_HEAT_LOW=82` (the engine's heat wait before prompt chunks)
+    and `MEMORY_PRESSURE=1` (`TENSORFOLD_MEMORY_PRESSURE=1`, the engine's PSI governor). All are in the context-fit key.
+  - Tests: `scripts/tests/memguard-guard.sh` (the guard on a planted `/proc` and `/sys`), `scripts/tests/stability-config.sh`
+    (defaults, refusals, flags); `scripts/tests/memguard-detached.sh` covers both guards.
+
 - **2026-12-11 (fix)** -- Engine patch `0096`: TP=2 paired prefill (`pair4096` / `tailPairRa` / `takesTwo`)
   now checks prompt-cache marks across the full paired span `(start, start + ra + rb)` instead of only chunk `a`
   `(start, start + ra]`. Previously, marks landing inside chunk `b` (for example, `2048` on a 2502-token prompt
