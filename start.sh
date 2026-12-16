@@ -33,6 +33,7 @@ FIT_FILE="$STATE_DIR/context-fit.tsv"
 fit_key() {
   printf '%s|' "$PATCHES_HASH" "$MODEL_DIR" "$WORKER" "$TP" "$PARALLEL" "$KV" "$KV_PAGES" "$DENSE" "$HEAD" "$VISION" "$VISION_MAX_IMAGES" \
     "$DRAFTER" "$DRAFTER_BITS" "$MEMORY_RESERVE_GIB" "$PROMPT_CACHE_GIB" "$CACHE_FIRST" "$HOST_CACHE_GIB" "$LEARN_GIB" "$KV_SHARD" "$KV_SHARE" "$ROCE" "$CONTEXT_MAX" "$SERVE_EXTRA_ARGS" \
+    "$VIDEO_TOKENS" "$MAX_INFLIGHT" "$TF_HEAT_HIGH" "$TF_HEAT_LOW" "$MEMORY_PRESSURE" "$CONTAINER_MEMORY_GIB" "$CONTAINER_MEMORY_HOST_GIB" "$CPUSET" \
     | sha256sum | cut -c1-16
 }
 fit_boot_id() {
@@ -62,12 +63,18 @@ remember_context() {
 # engine states the bytes, not the window: the streams' caches at the asked window and the room left on that rank.
 # Both Sparks' figures count and the tightest wins -- rank 0 also carries the HTTP server and the vision tower, and
 # whatever else its Spark runs comes out of the same unified memory. A stream has a fixed part (KDA state, rings:
-# CONTEXT_FIT_FIXED_GIB) besides its per-token caches; CONTEXT_FIT_MARGIN leaves room for the rest.
+# CONTEXT_FIT_FIXED_GIB) besides its per-token caches; CONTEXT_FIT_MARGIN leaves room for the rest. On KV pages the
+# engine's own window comes first, then the other PARALLEL-1 streams' fixed parts and PROMPT_CACHE_GIB: both refusals
+# there (NoStream: the window alone does not fit; TooMany: the fixed parts do not fit beside it) are sized with those
+# taken out first, at a 512-row page's 3.40 MiB (6963 bytes a token) when the refusal names no window.
 fit_context() {
-  python3 - "$1" "$2" "$CONTEXT_FIT_MARGIN" "$CONTEXT" "${CONTEXT_FIT_FIXED_GIB:-0.4}" <<'PY'
+  python3 - "$1" "$2" "$CONTEXT_FIT_MARGIN" "$CONTEXT" "${CONTEXT_FIT_FIXED_GIB:-0.4}" "$PARALLEL" "${PROMPT_CACHE_GIB:-0}" <<'PY'
 import re, sys
 text = open(sys.argv[1], errors="replace").read()
 asked, margin, auto, fixed = int(sys.argv[2]), float(sys.argv[3]), sys.argv[4] == "auto", float(sys.argv[5])
+others = int(sys.argv[6]) - 1 if sys.argv[6].isdigit() else 0  # --parallel auto serves fewer instead of refusing
+cache = float(sys.argv[7] or 0)
+token_bytes = 6963                          # KV pages: 3.40 MiB a 512-row page
 num = r"([0-9]+(?:\.[0-9]+)?)"
 w = None
 named = re.findall(r"largest fitting prompt-plus-reply window: ([0-9]+) tokens", text)
@@ -90,8 +97,14 @@ if w is None:  # shared KV pages (bf16, or fp8 with KV_PAGES=on): the engine's o
     m = re.findall(r"one at a ([0-9]+)-token window takes " + num + r" GiB of KV pages, and the budget leaves " + num + " GiB", text)
     if m:
         w0, p, r = int(m[-1][0]), float(m[-1][1]), float(m[-1][2])
-        if p > 0:
-            w = w0 * r / p * margin * 0.9
+        if p > 0:  # what the window may take once the other streams' fixed parts and the cache are out (else: TooMany next)
+            w = w0 * (r - others * fixed - cache) / p * margin
+if w is None and auto:  # KV pages, --parallel N: N-1 fixed parts (X) don't fit beside the window in the room (R)
+    m = re.findall(r"--parallel ([0-9]+) needs " + num + r" GiB for its other streams' fixed parts, state runs and a page each, "
+                   r"and the CUDA memory budget leaves " + num + " GiB", text)
+    fits = [(float(r) - float(x) - cache - 0.25) * 2**30 / token_bytes * margin for _, x, r in m]
+    if fits:
+        w = min(fits)
 if w is None:
     m = re.findall(r"one at a ([0-9]+)-token window takes " + num + r" GiB, and " + num + " GiB is left after", text)
     if m:
@@ -105,6 +118,32 @@ if w is not None:
     if 8192 <= w < asked:
         print(w)
 PY
+}
+# After a refused start: `new`, the window the next start asks for (empty: nothing to go by), or E_START with the reason.
+next_context() {
+  local fits t
+  new=''
+  # Both ranks' logs: when one rank leaves first, the other can be stopped before its own refusal line is written.
+  [[ "$CONTEXT_RETRY" != 1 ]] || new=$(fit_context <(cat "$RUN_LOG_DIR"/rank*.log 2>/dev/null) "$CTX" || true)
+  # No figures at all under auto on the first refusal: the newest window any settings served, when smaller.
+  if [[ -z "$new" && "$CONTEXT_RETRY" == 1 && "$CONTEXT" == auto && "$ATTEMPT" == 1 && -f "$FIT_FILE" ]]; then
+    new=$(sort -t$'\t' -k3,3 "$FIT_FILE" | awk -F'\t' -v asked="$CTX" 'END { if ($2 + 0 >= 8192 && $2 + 0 < asked) print $2 }')
+  fi
+  # On KV pages the plan sets the engine's own --context window aside first, then the other streams' fixed parts. Under
+  # CONTEXT=auto a refusal there ("--parallel N needs X GiB for its other streams' fixed parts, ... leaves R GiB") gives
+  # fit_context the window that leaves them room; a "fits: ... --context T" hint, where an engine prints one, wins.
+  # Otherwise, or when neither gives a smaller window, say so and stop.
+  if grep -qh "for its other streams' fixed parts" "$RUN_LOG_DIR"/rank*.log 2>/dev/null; then
+    fits=$(grep -ho 'fits: .*' "$RUN_LOG_DIR"/rank*.log 2>/dev/null | tail -1 || true)
+    t=$(grep -o -- '--context [0-9]*' <<< "$fits" | grep -o '[0-9]*$' || true)
+    if [[ "$CONTEXT" == auto && -n "$t" ]] && (( t >= 8192 && t < CTX )); then
+      new=$(( t * 99 / 100 / 1024 * 1024 ))
+    elif [[ "$CONTEXT" != auto || -z "$new" ]]; then
+      show_failure
+      fail E_START "The shared KV page pool can't hold $PARALLEL streams' fixed parts beside one $CTX-token window ($(grep -ho "needs [0-9.]* GiB for its other streams' fixed parts.*" "$RUN_LOG_DIR"/rank*.log | tail -1)). ${fits:+The engine says $fits. }Lower CONTEXT or MEMORY_RESERVE_GIB (now $MEMORY_RESERVE_GIB), or PARALLEL."
+    fi
+  fi
+  return 0
 }
 FIT_KEY=$(fit_key)
 if [[ "$CONTEXT" == auto ]]; then
@@ -170,8 +209,11 @@ build_serve_args() {
   [[ -z "$REASONING_EFFORT" ]] || SERVE_ARGS+=(--reasoning-effort "$REASONING_EFFORT")
   if [[ "$VISION" == 1 ]]; then
     SERVE_ARGS+=(--vision --vision-max-images "$VISION_MAX_IMAGES")
-    [[ "$WITH_VIDEO" == 1 ]] || SERVE_ARGS+=(--vision-video-tokens 64)
+    # VIDEO_TOKENS: the videos' visual-token budget (4096 at TP=1: their frames' scratch is unified memory too)
+    if [[ "$WITH_VIDEO" == 1 ]]; then SERVE_ARGS+=(--vision-video-tokens "$VIDEO_TOKENS"); else SERVE_ARGS+=(--vision-video-tokens 64); fi
   fi
+  # MAX_INFLIGHT: requests past it get HTTP 429 before their body is read (request_admission.zig)
+  [[ "${MAX_INFLIGHT:-0}" == 0 ]] || SERVE_ARGS+=(--max-inflight "$MAX_INFLIGHT")
   [[ -z "$TEMPLATE_FILE" ]] || SERVE_ARGS+=(--chat-template /templates/chat_template.jinja)
   case "$DRAFTER" in
     dflash2) SERVE_ARGS+=(--drafter /dflash2 --drafter-bits "$DRAFTER_BITS") ;;
@@ -196,7 +238,7 @@ WORKER_ENV_FILE=''
 MANAGED_ENV=' HOME HF_HUB_OFFLINE CUDA_DEVICE_ORDER CUDA_VISIBLE_DEVICES TENSORFOLD_NO_UPDATE_CHECK TENSORFOLD_NO_LIVE
  TENSORFOLD_MEMORY_RESERVE_GIB TF_GLM_DENSE_BITS TF_GLM_HEAD_BITS TF_GLM_CLEAR_THINKING TF_GLM_RANK TF_GLM_WORLD TF_CUDA_DEVICE
  TF_KV_PAGES TF_GLM_CE_EXCHANGE TF_GLM_ABSORB_MMA TF_GLM_W8A8 TF_GLM_HOST_CACHE_GIB TENSORFOLD_PREFILL_SHARE TENSORFOLD_PREFILL_BUDGET TF_PROMPT_CACHE_FIRST TF_GLM_KV_SHARD TF_KV_SHARE TF_GLM_L2PF TF_GLM_L2PF_SITES TF_EXTRA_EOS TF_THINK_OFF_SPLIT
- TF_ROCE TF_ROCE_MAX_KB TF_ROCE_HCA TF_BIN TF_REPO TF_REF
+ TF_ROCE TF_ROCE_MAX_KB TF_ROCE_HCA TF_BIN TF_REPO TF_REF TF_HEAT_HIGH TF_HEAT_LOW TENSORFOLD_MEMORY_PRESSURE
  NCCL_COMM_ID NCCL_SOCKET_IFNAME NCCL_IB_HCA NCCL_IB_GID_INDEX NCCL_MIN_NCHANNELS NCCL_MAX_NCHANNELS '
 # The flags both ranks share. Everything that places a rank is added per rank, so the two fingerprints agree on the rest.
 build_env_args() {
@@ -228,6 +270,11 @@ build_env_args() {
   [[ "$EXTRA_EOS" == none ]] || ENV_ARGS+=(-e "TF_EXTRA_EOS=$EXTRA_EOS")
   # THINK_OFF_SPLIT: engine patch 0121 moves a thinking-off draft closed by </think> into reasoning_content
   [[ "$THINK_OFF_SPLIT" == 0 ]] || ENV_ARGS+=(-e "TF_THINK_OFF_SPLIT=$THINK_OFF_SPLIT")
+  # Heat wait before each prompt chunk (heat.zig: both or neither; every rank's fingerprint carries them). Off when
+  # TF_HEAT_HIGH is empty or 0 (prepare.sh's heat_on; spelled out so this function stands alone in the tests).
+  [[ -z "${TF_HEAT_HIGH:-}" || "$TF_HEAT_HIGH" =~ ^0+([.]0*)?$ ]] || ENV_ARGS+=(-e "TF_HEAT_HIGH=$TF_HEAT_HIGH" -e "TF_HEAT_LOW=$TF_HEAT_LOW")
+  # The engine's PSI governor (memory_pressure.zig): on Linux only when named 1
+  [[ "${MEMORY_PRESSURE:-0}" != 1 ]] || ENV_ARGS+=(-e "TENSORFOLD_MEMORY_PRESSURE=1")
   # Variables you exported yourself. Rank 0 takes them by name, so no value is printed or put on a command line.
   # Rank 1 cannot: `docker run -e KEY` on the worker would read the worker's environment, where they are not set, and
   # the two ranks would then serve with different settings. Their values go to the worker in an env file instead
@@ -270,7 +317,12 @@ rank_env_args() {
 }
 
 # Every container gets the GPU and the host network; multi-node ranks also get the RDMA devices and locked memory.
-RUN_ARGS=(--gpus all --ipc=host --network host --shm-size 16g --ulimit stack=67108864)
+# --oom-score-adj 1000: if the kernel's OOM killer runs, the engine (~110 GiB, much of it CUDA memory its RSS may not
+# show) is its first choice, not sshd or dockerd, so the box comes back without a power cycle.
+RUN_ARGS=(--gpus all --ipc=host --network host --shm-size 16g --ulimit stack=67108864 --oom-score-adj 1000)
+CONTAINER_MEMORY=$(container_memory_gib) || fail E_CONFIG "CONTAINER_MEMORY_GIB=auto: could not read MemTotal from /proc/meminfo, or MemTotal less CONTAINER_MEMORY_HOST_GIB=$CONTAINER_MEMORY_HOST_GIB leaves nothing."
+[[ -z "$CONTAINER_MEMORY" ]] || RUN_ARGS+=(--memory "${CONTAINER_MEMORY}g" --memory-swap "${CONTAINER_MEMORY}g")
+[[ -z "$CPUSET" ]] || RUN_ARGS+=(--cpuset-cpus "$CPUSET")
 if (( TP > 1 )); then
   RUN_ARGS+=(--cap-add IPC_LOCK --ulimit memlock=-1)
   [[ ! -e /dev/infiniband ]] || RUN_ARGS+=(--device /dev/infiniband)
@@ -309,20 +361,42 @@ collect_logs() {
 
 # --- the memory guard ------------------------------------------------------------------------------------------------
 # A Spark's weights, KV pool, prompt cache and everything else it runs share one pool, and a box driven into reclaim
-# can stop answering long before the OOM killer picks a victim. The guard samples both Sparks and stops the server
-# when one stays under the floor, so the pair comes down in order instead of being killed.
+# can stop answering long before the OOM killer picks a victim. TP=1: scripts/memguard.sh, a loop of bash builtins
+# that SIGKILLs the container under the panic floor, under the floor held MEMGUARD_HOLD_S, or over the PSI mark held
+# MEMGUARD_PSI_HOLD_S, and keeps LOG_DIR/memguard-samples.log. TP=2: both Sparks sampled, ./stop.sh when one stays under the floor. One guard at
+# a time ($STATE_DIR/memguard.pid), so the "already running" path starts one too; stop.sh ends it.
 start_memguard() {
   [[ "$MEMGUARD" == 1 ]] || return 0
-  local target_desc
+  local target_desc pid
   target_desc=$([[ "$TP" == 1 ]] && echo 'this Spark' || echo 'both Sparks')
   if [[ "$DRY_RUN" == 1 ]]; then
-    log "Memory guard: sample MemAvailable (plus parked pages) on $target_desc every ${MEMGUARD_INTERVAL_S} s and run"
-    log "./stop.sh when $([[ "$TP" == 1 ]] && echo 'it' || echo 'one') stays under ${MEMGUARD_FLOOR_GIB} GiB for ${MEMGUARD_HOLD_S} s."
+    if [[ "$TP" == 1 ]]; then
+      log "Memory guard (scripts/memguard.sh, bash builtins only): every ${MEMGUARD_INTERVAL_S} s count MemAvailable plus parked pages and"
+      log "read PSI; SIGKILL the container under ${MEMGUARD_PANIC_GIB} GiB at once, under ${MEMGUARD_FLOOR_GIB} GiB for ${MEMGUARD_HOLD_S} s, or at PSI full"
+      log "avg10 >= ${MEMGUARD_PSI_FULL} for ${MEMGUARD_PSI_HOLD_S} s, then ./stop.sh; samples in $LOG_DIR/memguard-samples.log."
+    else
+      log "Memory guard: sample MemAvailable (plus parked pages) on $target_desc every ${MEMGUARD_INTERVAL_S} s and run"
+      log "./stop.sh when one stays under ${MEMGUARD_FLOOR_GIB} GiB for ${MEMGUARD_HOLD_S} s."
+    fi
     return 0
   fi
+  if pid=$(memguard_pid); then
+    log "[I_MEMGUARD] The memory guard already runs (pid $pid, $STATE_DIR/memguard.pid)."
+    return 0
+  fi
+  mkdir -p "$STATE_DIR"
   # The guard outlives start.sh, so it takes nothing of start.sh's: not the lock (fd 8), and not the caller's
-  # stdin, stdout or stderr. Holding them kept `ssh spark './start.sh'` from returning after LIVE (issue 7); its one
-  # message goes to memguard.log in the run directory.
+  # stdin, stdout or stderr. Holding them kept `ssh spark './start.sh'` from returning after LIVE (issue 7); its
+  # messages go to memguard.log in the run directory.
+  if (( TP == 1 )); then
+    ( exec 8>&-                   # never hold start.sh's lock
+      export CONTAINER_NAME STATE_DIR LOG_DIR REPO_ROOT MEMGUARD_PANIC_GIB MEMGUARD_FLOOR_GIB MEMGUARD_HOLD_S \
+        MEMGUARD_INTERVAL_S MEMGUARD_PSI_FULL MEMGUARD_PSI_HOLD_S MEMGUARD_SAMPLE_S MEMGUARD_SAMPLES_KB
+      exec bash "$REPO_ROOT/scripts/memguard.sh" ) </dev/null >> "$RUN_LOG_DIR/memguard.log" 2>&1 &
+    MEMGUARD_PID=$!
+    log "[I_MEMGUARD] Watching this Spark: SIGKILL under ${MEMGUARD_PANIC_GIB} GiB, under ${MEMGUARD_FLOOR_GIB} GiB held ${MEMGUARD_HOLD_S} s, or PSI full avg10 >= ${MEMGUARD_PSI_FULL} held ${MEMGUARD_PSI_HOLD_S} s (pid $MEMGUARD_PID, its log $RUN_LOG_DIR/memguard.log, samples $LOG_DIR/memguard-samples.log; MEMGUARD=0 turns it off)."
+    return 0
+  fi
   ( exec 8>&-                     # never hold start.sh's lock
     under_here=0; under_there=0; tick=0; there=''
     # The worker's figure is taken about every 10 s (it costs an ssh round trip); this Spark's at every tick.
@@ -344,14 +418,15 @@ start_memguard() {
         (( under_there < MEMGUARD_HOLD_S )) || { who=$(worker_host); low=$there; }
         printf '%s [memguard] %s: %s GiB available, under the %s GiB floor for %s s; stopping the server\n' \
           "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$who" "$low" "$MEMGUARD_FLOOR_GIB" "$MEMGUARD_HOLD_S"
+        rm -f -- "$STATE_DIR/memguard.pid"   # so stop.sh does not stop this guard while it waits for it
         MEMGUARD=0 "$REPO_ROOT/stop.sh" 2>&1 || true
         exit 0
       fi
     done ) </dev/null >> "$RUN_LOG_DIR/memguard.log" 2>&1 &
   MEMGUARD_PID=$!
+  printf '%s\n' "$MEMGUARD_PID" > "$STATE_DIR/memguard.pid"
   log "[I_MEMGUARD] Watching $target_desc: a stop below ${MEMGUARD_FLOOR_GIB} GiB held ${MEMGUARD_HOLD_S} s (pid $MEMGUARD_PID, its log $RUN_LOG_DIR/memguard.log; MEMGUARD=0 turns it off)."
 }
-stop_memguard() { [[ -z "${MEMGUARD_PID:-}" ]] || { kill "$MEMGUARD_PID" 2>/dev/null || true; wait "$MEMGUARD_PID" 2>/dev/null || true; }; }
 
 # The optional key is passed by environment name and as a header from a file descriptor; never printed.
 api_curl() {
@@ -638,6 +713,8 @@ else
     [[ -d "$RUN_LOG_DIR" ]] || fail E_LOG 'The running container has no accessible log directory. Inspect its mounts.'
     (( TP == 1 )) || detect_link
     wait_ready || { show_failure; fail E_START "The server exited. Inspect $LOG_DIR/current/rank*.log; ./stop.sh archives them."; }
+    # A guard that died with whatever ran it (a service restart) is started again; a live one is left alone.
+    start_memguard
     finish_start
     exit 0
   fi
@@ -713,26 +790,7 @@ if [[ "$DRY_RUN" != 1 ]] && ! wait_ready; then
   # Up to CONTEXT_RETRIES more starts, each at the window the last refusal allows (the estimate tightens every time).
   while :; do
     collect_logs
-    new=''
-    # Both ranks' logs: when one rank leaves first, the other can be stopped before its own refusal line is written.
-    [[ "$CONTEXT_RETRY" != 1 ]] || new=$(fit_context <(cat "$RUN_LOG_DIR"/rank*.log 2>/dev/null) "$CTX" || true)
-    # No figures at all under auto on the first refusal: the newest window any settings served, when smaller.
-    if [[ -z "$new" && "$CONTEXT_RETRY" == 1 && "$CONTEXT" == auto && "$ATTEMPT" == 1 && -f "$FIT_FILE" ]]; then
-      new=$(sort -t$'\t' -k3,3 "$FIT_FILE" | awk -F'\t' -v asked="$CTX" 'END { if ($2 + 0 >= 8192 && $2 + 0 < asked) print $2 }')
-    fi
-    # On KV pages the plan sets the engine's own --context window aside first, then the other streams' fixed parts. A
-    # refusal there names what fits ("fits: --parallel N, TENSORFOLD_MEMORY_RESERVE_GIB=G (now G), --context T"): under
-    # CONTEXT=auto take its --context; otherwise, or when it names none, say so and stop.
-    if grep -qh "for its other streams' fixed parts" "$RUN_LOG_DIR"/rank*.log 2>/dev/null; then
-      fits=$(grep -ho 'fits: .*' "$RUN_LOG_DIR"/rank*.log 2>/dev/null | tail -1)
-      t=$(grep -o -- '--context [0-9]*' <<< "$fits" | grep -o '[0-9]*$' || true)
-      if [[ "$CONTEXT" == auto && -n "$t" ]] && (( t >= 8192 && t < CTX )); then
-        new=$(( t * 99 / 100 / 1024 * 1024 ))
-      else
-        show_failure
-        fail E_START "The shared KV page pool can't hold $PARALLEL streams' fixed parts beside one $CTX-token window ($(grep -ho "needs [0-9.]* GiB for its other streams' fixed parts.*" "$RUN_LOG_DIR"/rank*.log | tail -1)). ${fits:+The engine says $fits. }Lower CONTEXT or MEMORY_RESERVE_GIB (now $MEMORY_RESERVE_GIB), or PARALLEL."
-      fi
-    fi
+    next_context
     if [[ -z "$new" ]] || (( ATTEMPT > ${CONTEXT_RETRIES:-3} )); then
       show_failure
       (( ATTEMPT == 1 )) && fail E_START "A rank exited during startup. Inspect $LOG_DIR/current/rank*.log; ./stop.sh archives them."
