@@ -231,8 +231,11 @@ fi
 # max(4 GiB, MemTotal/10), about 11.9 GiB on a 128 GB Spark; its floor is 2. 6.5 everywhere since 2026-11-11 (it was 12;
 # the pair ran 9.5). Raise it when a long session pushes a Spark toward its floor: rank 0 also carries the HTTP server
 # and the vision tower.
+# TP=1: 7 since Spark Swapper's fork (2026-12-16; it was 4.5). At 4.5 a box serving agents kept only ~4 GiB free and
+# went down hard after 15-35 minutes with no OOM line; the 2.5 GiB more is room for a burst (vision scratch, a request
+# spike) to land in before the memory guard has to act, at the price of a smaller KV pool (CONTEXT=auto finds it).
 if [[ "$TP" == 1 ]]; then
-  MEMORY_RESERVE_GIB="${MEMORY_RESERVE_GIB:-4.5}"
+  MEMORY_RESERVE_GIB="${MEMORY_RESERVE_GIB:-7}"
 else
   MEMORY_RESERVE_GIB="${MEMORY_RESERVE_GIB:-6.5}"
 fi
@@ -291,6 +294,10 @@ L2PF="${L2PF:-1}"
 L2PF_SITES="${L2PF_SITES:-$([[ "${TP:-1}" == 1 ]] && echo f || echo nfo)}"
 VISION="${VISION:-1}"                            # --vision: images (rank 0's tower)
 VISION_MAX_IMAGES="${VISION_MAX_IMAGES:-50}"     # --vision-max-images: images per request (engine default 4, at most 64)
+# --vision-video-tokens: the visual tokens a request's videos share (64-262144; the engine's default is 16384). Its
+# frames' scratch comes out of the same unified pool as the KV pages, so a single Spark caps it at 4096. WITH_VIDEO=0
+# always passes 64 (video_url parts are refused there anyway).
+if [[ "$TP" == 1 ]]; then VIDEO_TOKENS="${VIDEO_TOKENS:-4096}"; else VIDEO_TOKENS="${VIDEO_TOKENS:-16384}"; fi
 # --chat-template: auto = with VISION=1, templates/glm-5.3-flash-vision.jinja (the checkpoint's own template, whose media
 # branch writes GLM's image and video markers instead of a "cannot see" note); none = the checkpoint's; or a file path
 CHAT_TEMPLATE="${CHAT_TEMPLATE:-auto}"
@@ -336,15 +343,64 @@ ABSORB_MMA="${ABSORB_MMA:-1}"                    # TF_GLM_ABSORB_MMA: measured f
 W8A8="${W8A8:-0}"                                # TF_GLM_W8A8: stashed (see above); a real rounding of activations
 SERVE_EXTRA_ARGS="${SERVE_EXTRA_ARGS:-}"         # more tensorfold-native serve flags, word-split, given to every rank
 
+# --- admission, heat and memory pressure (Spark Swapper's fork, TP=1 defaults) -------------------------------------
+# MAX_INFLIGHT (--max-inflight, request_admission.zig): requests in flight at once, the rest refused with HTTP 429
+# before their body is read, so a burst of agents cannot queue more prompts (and their vision scratch) than the box
+# holds. TP=1 default PARALLEL+2: every stream busy plus two waiting. 0: unset (no cap; the default elsewhere).
+if [[ "$TP" == 1 && "$PARALLEL" =~ ^[0-9]+$ ]]; then MAX_INFLIGHT="${MAX_INFLIGHT:-$(( PARALLEL + 2 ))}"
+elif [[ "$TP" == 1 ]]; then MAX_INFLIGHT="${MAX_INFLIGHT:-10}"   # PARALLEL=auto: up to 8 streams
+else MAX_INFLIGHT="${MAX_INFLIGHT:-0}"; fi
+# TF_HEAT_HIGH / TF_HEAT_LOW (heat.zig): before each prompt chunk the engine reads the hottest thermal zone and, when it
+# is above HIGH degrees C, waits in 2 s steps until it is at or under LOW. The GB10's only thermal trip is critical
+# (~104 C) and its fans are the embedded controller's, so this is the one brake below the trip. Empty or 0: off (the
+# engine's default; neither variable is passed). Set as recipe values, so an exported value is taken here.
+if [[ "$TP" == 1 ]]; then TF_HEAT_HIGH="${TF_HEAT_HIGH-90}"; TF_HEAT_LOW="${TF_HEAT_LOW-82}"
+else TF_HEAT_HIGH="${TF_HEAT_HIGH-}"; TF_HEAT_LOW="${TF_HEAT_LOW-}"; fi
+# TENSORFOLD_MEMORY_PRESSURE (memory_pressure.zig; off on Linux unless 1): the engine reads PSI every 250 ms; some or
+# full avg10 past its marks holds admission to one stream, keeps no new prompt states and sheds the prompt cache, and
+# full avg10 >= 10 refuses new requests with 503 until it eases. 1 (TP=1 default): on; 0: off (not passed).
+# An exported TENSORFOLD_MEMORY_PRESSURE (1/on, 0/off) sets the default: the name is recipe-managed now.
+case "${TENSORFOLD_MEMORY_PRESSURE:-}" in
+  1|on|ON|On) _mp=1 ;;
+  0|off|OFF|Off) _mp=0 ;;
+  *) if [[ "$TP" == 1 ]]; then _mp=1; else _mp=0; fi ;;
+esac
+MEMORY_PRESSURE="${MEMORY_PRESSURE:-$_mp}"
+unset _mp
+
+# --- the container's own limits ------------------------------------------------------------------------------------
+# CONTAINER_MEMORY_GIB: --memory and --memory-swap for the engine's container (a cgroup limit, so the kernel kills the
+# engine, not the box, at that line). Empty (default): no limit. auto: MemTotal GiB less CONTAINER_MEMORY_HOST_GIB. A
+# number: that many GiB. Untested on GB10: whether the driver charges CUDA allocations to the cgroup is not known here.
+CONTAINER_MEMORY_GIB="${CONTAINER_MEMORY_GIB:-}"
+CONTAINER_MEMORY_HOST_GIB="${CONTAINER_MEMORY_HOST_GIB:-5}"
+# CPUSET: --cpuset-cpus for the engine's container (empty: every core). Meant for pinning the engine to the GB10's
+# efficiency cores (check lscpu's MAXMHZ column first) so the host keeps the performance cores; untested here.
+CPUSET="${CPUSET:-}"
+
 # --- memory guard ----------------------------------------------------------------------------------------------------
 # A Spark's weights, KV, prompt cache and everything else it runs share one 128 GB pool, and a box driven into the
-# kernel's reclaim path can stop answering ssh long before the OOM killer picks a victim. MEMGUARD=1 samples
-# MemAvailable on both Sparks and, when one stays under MEMGUARD_FLOOR_GIB for MEMGUARD_HOLD_S, stops the server (the
-# same way ./stop.sh does) and says which Spark and when in the run's log. 0 turns it off.
+# kernel's reclaim path can stop answering ssh long before the OOM killer picks a victim. 0 turns the guard off.
+# TP=1 (scripts/memguard.sh): a loop of bash builtins only, so it still runs while the box thrashes. Every
+# MEMGUARD_INTERVAL_S it counts available memory as the engine does (MemAvailable plus parked per-CPU pages) and reads
+# PSI. Under MEMGUARD_PANIC_GIB once, or under MEMGUARD_FLOOR_GIB or at PSI full avg10 >= MEMGUARD_PSI_FULL (0: no PSI
+# test) for MEMGUARD_HOLD_S, it SIGKILLs the container (a graceful stop can take longer than the box has), then runs
+# ./stop.sh to archive the logs. It also keeps LOG_DIR/memguard-samples.log (every MEMGUARD_SAMPLE_S, every tick under
+# twice the floor), which survives stop.sh. TP=2: both Sparks sampled, a ./stop.sh under the floor held for the hold.
 MEMGUARD="${MEMGUARD:-1}"
-MEMGUARD_FLOOR_GIB="${MEMGUARD_FLOOR_GIB:-2.5}"
-MEMGUARD_HOLD_S="${MEMGUARD_HOLD_S:-4}"
-MEMGUARD_INTERVAL_S="${MEMGUARD_INTERVAL_S:-2}"
+if [[ "$TP" == 1 ]]; then
+  MEMGUARD_FLOOR_GIB="${MEMGUARD_FLOOR_GIB:-3.5}"
+  MEMGUARD_HOLD_S="${MEMGUARD_HOLD_S:-2}"
+  MEMGUARD_INTERVAL_S="${MEMGUARD_INTERVAL_S:-1}"
+else
+  MEMGUARD_FLOOR_GIB="${MEMGUARD_FLOOR_GIB:-2.5}"
+  MEMGUARD_HOLD_S="${MEMGUARD_HOLD_S:-4}"
+  MEMGUARD_INTERVAL_S="${MEMGUARD_INTERVAL_S:-2}"
+fi
+MEMGUARD_PANIC_GIB="${MEMGUARD_PANIC_GIB:-2}"    # TP=1: one sample under this fires at once
+MEMGUARD_PSI_FULL="${MEMGUARD_PSI_FULL:-25}"     # TP=1: /proc/pressure/memory full avg10, percent (0: off)
+MEMGUARD_SAMPLE_S="${MEMGUARD_SAMPLE_S:-5}"      # TP=1: memguard-samples.log cadence above twice the floor
+MEMGUARD_SAMPLES_KB="${MEMGUARD_SAMPLES_KB:-8192}"   # memguard-samples.log size before it moves to .1
 
 # --- checks and timeouts -----------------------------------------------------------------------------------------------
 DRY_RUN="${DRY_RUN:-0}"                          # 1: print the plan; no Docker, ssh, GPU, download or file change

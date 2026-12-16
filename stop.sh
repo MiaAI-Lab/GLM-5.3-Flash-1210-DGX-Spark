@@ -54,6 +54,10 @@ if [[ "${GLM_STOP_LOCK_HELD:-0}" != 1 ]]; then
   flock -n 8 || fail E_LOCK 'Another start, stop or preparation is in progress.'
 fi
 
+# The memory guard first: it watches the container this stop removes. (A guard that fired drops its pidfile before it
+# runs this script, so it is not stopped here.)
+stop_memguard
+
 here=0 there=0
 if docker container inspect "$CONTAINER_NAME" >/dev/null 2>&1; then here=1; fi
 if [[ "$TP" != 1 && -n "$WORKER" ]] && wssh docker container inspect "$CONTAINER_NAME" >/dev/null 2>&1; then there=1; fi
