@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # scripts/memguard.sh (the TP=1 memory guard) on a planted /proc and /sys, with a sleeping process standing in for the
-# container's init: it fires on one sample under the panic floor, after MEMGUARD_HOLD_S under the floor, and on PSI;
-# it does not fire above the floor (counting the parked per-CPU pages) and exits once the init is gone; it writes and
-# rotates the samples log; and its pidfile keeps a second guard from starting. No Spark, Docker or Linux needed.
+# container's init: it fires on one sample under the panic floor, after MEMGUARD_HOLD_S under the floor, and on PSI
+# after MEMGUARD_PSI_HOLD_S; it does not fire above the floor (counting the parked per-CPU pages) and exits once the
+# init is gone; it reads /proc/zoneinfo every tick only within 1 GiB of the floor; it writes and rotates the samples
+# log; and its pidfile keeps a second guard from starting. No Spark, Docker or Linux needed. Under bash 3 (macOS) the
+# guard reads its files line by line; on bash 4+ (every Spark) with mapfile, so run it there too when one is at hand.
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.."
 repo=$PWD
@@ -67,7 +69,7 @@ start_guard() {
   env -i PATH="$PATH" HOME="$HOME" CONTAINER_NAME=test STATE_DIR="$c/state" LOG_DIR="$c/logs" REPO_ROOT="$c/repo" \
     MEMGUARD_PROC="$c/proc" MEMGUARD_SYS="$c/sys" MEMGUARD_INIT_PID="$DUMMY" MEMGUARD_PAGE_BYTES=4096 \
     MEMGUARD_INTERVAL_S=1 MEMGUARD_HOLD_S=2 MEMGUARD_PANIC_GIB=2 MEMGUARD_FLOOR_GIB=3.5 MEMGUARD_PSI_FULL=25 \
-    MEMGUARD_SAMPLE_S=5 MEMGUARD_SAMPLES_KB=8192 "$@" bash "$repo/scripts/memguard.sh" > "$c/logs/run/memguard.log" 2>&1 &
+    MEMGUARD_PSI_HOLD_S=8 MEMGUARD_SAMPLE_S=5 MEMGUARD_SAMPLES_KB=8192 "$@" bash "$repo/scripts/memguard.sh" > "$c/logs/run/memguard.log" 2>&1 &
   GUARD=$!; kids+=("$GUARD")
 }
 # wait_guard <seconds>: 0 once the guard has exited (its status in GUARD_STATUS), 1 when it still runs.
@@ -148,13 +150,16 @@ else
   else bad 'parked pages count' "$(head -2 "$c/logs/memguard-samples.log")"; fi
 fi
 
-# 5. PSI full avg10 at or over MEMGUARD_PSI_FULL with plenty available: fires after the hold; 0 turns the test off.
-case_dir psi $(( GIB * 10 )) 0 30.00; dummy psi; start_guard psi
+# 5. PSI full avg10 at or over MEMGUARD_PSI_FULL with plenty available: fires after MEMGUARD_PSI_HOLD_S (4 s here), not
+#    after MEMGUARD_HOLD_S (2 s); 0 turns the test off.
+case_dir psi $(( GIB * 10 )) 0 30.00; dummy psi; start_guard psi MEMGUARD_PSI_HOLD_S=4
 c="$root/psi"
-if ! wait_guard 8; then bad 'PSI fires' 'the guard still runs after 8 s'
+sleep 3
+if ! alive "$GUARD" || ! alive "$DUMMY"; then bad 'PSI hold' "it fired before MEMGUARD_PSI_HOLD_S: $(cat "$c/logs/run/memguard.log")"
+elif ! wait_guard 8; then bad 'PSI fires' 'the guard still runs after 11 s'
 elif alive "$DUMMY"; then bad 'PSI fires' 'the stand-in init is still alive'
-elif ! grep -q 'FIRE: PSI memory full avg10 at or over MEMGUARD_PSI_FULL=25' "$c/logs/run/memguard.log"; then bad 'PSI fires' "$(cat "$c/logs/run/memguard.log")"
-else pass 'PSI full avg10 over MEMGUARD_PSI_FULL fires after the hold'; fi
+elif ! grep -q 'FIRE: PSI memory full avg10 at or over MEMGUARD_PSI_FULL=25 for [4-9] s' "$c/logs/run/memguard.log"; then bad 'PSI fires' "$(cat "$c/logs/run/memguard.log")"
+else pass 'PSI full avg10 over MEMGUARD_PSI_FULL fires after MEMGUARD_PSI_HOLD_S, not MEMGUARD_HOLD_S'; fi
 case_dir psioff $(( GIB * 10 )) 0 30.00; dummy psioff; start_guard psioff MEMGUARD_PSI_FULL=0
 sleep 3
 if alive "$GUARD" && alive "$DUMMY"; then pass 'MEMGUARD_PSI_FULL=0 turns the PSI test off'
@@ -184,6 +189,21 @@ case_dir gone $(( GIB * 10 )) 0 0.00; DUMMY=999999; start_guard gone
 if wait_guard 4 && (( GUARD_STATUS != 0 )) && grep -q 'nothing to guard' "$root/gone/logs/run/memguard.log"; then
   pass 'no running container: the guard exits'
 else bad 'no container' "$(cat "$root/gone/logs/run/memguard.log")"; fi
+
+# 9. /proc/zoneinfo every tick only when MemAvailable is under the floor + 1 GiB (4.5 GiB here), else at the sample
+#    cadence (30 s here): 2 GiB parked at the start, none a second later. At 5 GiB the per-tick samples (under twice
+#    the floor) keep the first figure; at 4 GiB they follow the file.
+for z in 5 4; do
+  case_dir "zone$z" $(( GIB * z )) 524288 0.00; dummy "zone$z"; start_guard "zone$z" MEMGUARD_SAMPLE_S=30
+  sleep 1.5
+  case_dir "zone$z" $(( GIB * z )) 0 0.00
+  sleep 2.5
+  rmdir "$root/zone$z/proc/$DUMMY"; wait_guard 4 || true
+done
+s5=$(cat "$root/zone5/logs/memguard-samples.log" 2>/dev/null); s4=$(cat "$root/zone4/logs/memguard-samples.log" 2>/dev/null)
+if [[ "$s5" != *'parked_kib=2097152'* || "$s5" == *'parked_kib=0 '* ]]; then bad 'zoneinfo cadence over floor + 1 GiB' "$s5"
+elif [[ "$s4" != *'parked_kib=2097152'* || "$s4" != *'parked_kib=0 '* ]]; then bad 'zoneinfo every tick under floor + 1 GiB' "$s4"
+else pass '/proc/zoneinfo is read every tick only within 1 GiB of the floor'; fi
 
 [[ -z "${MEMGUARD_TEST_SHOW:-}" ]] || cat "$root/panic/logs/run/memguard.log" "$root/hold/logs/memguard-samples.log"
 exit "$fails"

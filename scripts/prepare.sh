@@ -109,7 +109,7 @@ validate_config() {
   is_number "$MEMGUARD_FLOOR_GIB" || fail E_CONFIG 'MEMGUARD_FLOOR_GIB must be a number of GiB.'
   is_number "$MEMGUARD_PANIC_GIB" || fail E_CONFIG 'MEMGUARD_PANIC_GIB must be a number of GiB.'
   { is_number "$MEMGUARD_PSI_FULL" && at_least 100 "$MEMGUARD_PSI_FULL"; } || fail E_CONFIG 'MEMGUARD_PSI_FULL must be a percent, 0 (off) to 100.'
-  for key in MEMGUARD_HOLD_S MEMGUARD_INTERVAL_S MEMGUARD_SAMPLE_S MEMGUARD_SAMPLES_KB; do
+  for key in MEMGUARD_HOLD_S MEMGUARD_PSI_HOLD_S MEMGUARD_INTERVAL_S MEMGUARD_SAMPLE_S MEMGUARD_SAMPLES_KB; do
     [[ "${!key}" =~ ^[1-9][0-9]*$ ]] || fail E_CONFIG "$key must be a positive integer."
   done
   { [[ "$VIDEO_TOKENS" =~ ^[1-9][0-9]*$ ]] && (( VIDEO_TOKENS >= 64 && VIDEO_TOKENS <= 262144 )); } \

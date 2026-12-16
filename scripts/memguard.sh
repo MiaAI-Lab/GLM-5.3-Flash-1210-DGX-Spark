@@ -3,14 +3,19 @@
 #
 # A Spark's weights, KV pool and everything else it runs share one unified pool that cannot swap CUDA memory, and a box
 # driven into reclaim stops scheduling ordinary programs well before the OOM killer acts: a guard that forks docker,
-# awk or sleep every tick stalls exactly when it is needed. So each tick here runs bash builtins only (read, printf,
-# kill, [[ ]], arithmetic, a timed read for the pause); programs run only at start, and once the guard has fired.
+# awk or sleep every tick stalls exactly when it is needed. So each tick here runs bash builtins only (mapfile, read,
+# printf, kill, [[ ]], arithmetic, a timed read for the pause); programs run only at start, and once it has fired.
+# Each /proc file is read in one pass (mapfile) and parsed from memory: `while read ...; done < file` seeks back after
+# every line on a seekable file, and /proc/zoneinfo (a seq_file) then regenerates itself, under the zone locks, for
+# every line it gives.
 #
 # Each tick: available memory as the engine counts it (MemAvailable plus the free pages parked on the per-CPU lists;
-# scripts/memavail.sh's rule) and PSI's memory "full avg10". It fires on one sample under MEMGUARD_PANIC_GIB, or when
-# available stays under MEMGUARD_FLOOR_GIB, or PSI full avg10 at or over MEMGUARD_PSI_FULL (0: no PSI test), for
-# MEMGUARD_HOLD_S. Firing: a record in memguard.log (this script's stdout), SIGKILL to the container's init (a graceful
-# stop takes 25-60 s the box may not have), docker kill when that is refused, then ./stop.sh to archive the logs.
+# scripts/memavail.sh's rule; /proc/zoneinfo every tick only under MEMGUARD_FLOOR_GIB + 1 GiB of MemAvailable, else at
+# the sample cadence) and PSI's memory "full avg10". It fires on one sample under MEMGUARD_PANIC_GIB, or when available
+# stays under MEMGUARD_FLOOR_GIB for MEMGUARD_HOLD_S, or when PSI full avg10 stays at or over MEMGUARD_PSI_FULL (0: no
+# PSI test) for MEMGUARD_PSI_HOLD_S (avg10 moves every 2 s, so 8 s by default: at least 3 of its updates). Firing: a
+# record in memguard.log (this script's stdout), SIGKILL to the container's init (a graceful stop takes 25-60 s the box
+# may not have), docker kill when that is refused, then ./stop.sh to archive the logs.
 #
 # LOG_DIR/memguard-samples.log gets a line every MEMGUARD_SAMPLE_S, and every tick under twice the floor: available,
 # MemAvailable, PSI, the hottest thermal zone and the fans. It sits outside the run directory, so stop.sh's archive and
@@ -25,6 +30,7 @@ PROC=${MEMGUARD_PROC:-/proc}
 SYS=${MEMGUARD_SYS:-/sys}
 INTERVAL=${MEMGUARD_INTERVAL_S:-1}
 HOLD=${MEMGUARD_HOLD_S:-2}
+PSI_HOLD=${MEMGUARD_PSI_HOLD_S:-8}
 SAMPLE_S=${MEMGUARD_SAMPLE_S:-5}
 PIDFILE="$STATE_DIR/memguard.pid"
 SAMPLES="$LOG_DIR/memguard-samples.log"
@@ -80,6 +86,7 @@ gib_kib PANIC_KIB "${MEMGUARD_PANIC_GIB:-2}"
 gib_kib FLOOR_KIB "${MEMGUARD_FLOOR_GIB:-3.5}"
 hundredths PSI_LIMIT "${MEMGUARD_PSI_FULL:-25}"
 FAST_KIB=$(( FLOOR_KIB * 2 ))
+ZONES_KIB=$(( FLOOR_KIB + 1048576 ))   # MemAvailable under this: /proc/zoneinfo every tick
 
 # The samples log: the previous one is kept as .1 once it passes MEMGUARD_SAMPLES_KB.
 SAMPLES_MAX=$(( ${MEMGUARD_SAMPLES_KB:-8192} * 1024 ))
@@ -104,14 +111,24 @@ pause() {
 }
 [[ -n "$PAUSE_FD" ]] || say "no FIFO for the pause; falling back to sleep (a fork each tick)"
 
-# MemTotal and MemAvailable (KiB; MA is -1 when the kernel gives none).
+# <file>: its lines in LINES_READ, in one sequential read (bash 4+, every Spark: mapfile seeks back once, at the end).
+# The line loop is for bash 3 (the macOS tests), whose files are planted regular files.
+if (( BASH_VERSINFO[0] >= 4 )); then
+  read_lines() { LINES_READ=(); mapfile -t LINES_READ < "$1"; }
+else
+  read_lines() { local l; LINES_READ=(); while IFS= read -r l || [[ -n "$l" ]]; do LINES_READ+=("$l"); done < "$1"; }
+fi
+# MemTotal and MemAvailable (KiB; MA is -1 when the kernel gives none). Lines are split by [[ =~ ]], not a here-string
+# (`read <<<` writes a temporary file on bash before 5.1).
 read_meminfo() {
-  local k v
+  local line
   MT=0; MA=-1
-  while read -r k v _; do
-    case "$k" in MemTotal:) MT=$v ;; MemAvailable:) MA=$v ;; esac
+  read_lines "$PROC/meminfo"
+  for line in ${LINES_READ[@]+"${LINES_READ[@]}"}; do
+    [[ "$line" =~ ^(MemTotal|MemAvailable):[[:space:]]*([0-9]+) ]] || continue
+    if [[ "${BASH_REMATCH[1]}" == MemTotal ]]; then MT=${BASH_REMATCH[2]}; else MA=${BASH_REMATCH[2]}; fi
     [[ "$MT" == 0 || "$MA" == -1 ]] || break
-  done < "$PROC/meminfo"
+  done
 }
 # The free pages parked on the per-CPU lists, in KiB, by the engine's rule (scripts/memavail.sh): under each zone's
 # pagesets line (four-space or "  vm stats" lines), the sum of count: less the sum of high_min: (or 512 MiB when the
@@ -120,7 +137,8 @@ read_parked() {
   local line t w1 w2 rest listed=0 count=0 high=0 bad=0 bytes
   PARKED=0
   [[ -r "$PROC/zoneinfo" ]] || return 0
-  while IFS= read -r line; do
+  read_lines "$PROC/zoneinfo"
+  for line in ${LINES_READ[@]+"${LINES_READ[@]}"}; do
     [[ "$line" != *$'\r'* ]] || line=${line//$'\r'/ }
     t=${line#"${line%%[![:space:]]*}"}; t=${t%"${t##*[![:space:]]}"}
     if [[ "$t" == pagesets ]]; then listed=1; continue; fi
@@ -131,19 +149,21 @@ read_parked() {
     rest=${t#"$w1"}; rest=${rest#"${rest%%[![:space:]]*}"}; w2=${rest%%[[:space:]]*}
     if [[ -z "$w2" || "$w2" == *[!0-9]* ]]; then bad=1; continue; fi
     if [[ "$w1" == count: ]]; then count=$(( count + 10#$w2 )); else high=$(( high + 10#$w2 )); fi
-  done < "$PROC/zoneinfo"
+  done
   (( !bad && count > 0 )) || return 0
   if (( high > 0 )); then bytes=$(( (count - high) * PAGE )); else bytes=$(( count * PAGE - 536870912 )); fi
   (( bytes <= 0 )) || PARKED=$(( bytes / 1024 ))
 }
 # PSI some and full avg10 as printed ('-' without /proc/pressure/memory) and full in hundredths (-1: none).
 read_psi() {
-  local kind a
+  local line
   PSI_SOME=-; PSI_FULL=-; PSI_FULL_H=-1
   [[ -r "$PROC/pressure/memory" ]] || return 0
-  while read -r kind a _; do
-    case "$kind" in some) PSI_SOME=${a#avg10=} ;; full) PSI_FULL=${a#avg10=} ;; esac
-  done < "$PROC/pressure/memory"
+  read_lines "$PROC/pressure/memory"
+  for line in ${LINES_READ[@]+"${LINES_READ[@]}"}; do
+    [[ "$line" =~ ^(some|full)[[:space:]]+avg10=([^[:space:]]*) ]] || continue
+    if [[ "${BASH_REMATCH[1]}" == some ]]; then PSI_SOME=${BASH_REMATCH[2]}; else PSI_FULL=${BASH_REMATCH[2]}; fi
+  done
   hundredths PSI_FULL_H "$PSI_FULL"
 }
 # The hottest thermal zone (degrees C, one decimal) and the ACPI fans' rpm. A thermal or fan read can go through the
@@ -181,9 +201,11 @@ sample() { # sample [note]
 fire() { # fire <reason>
   local line mem='' psi='' i
   # The files as they were when the guard decided, read before the kill frees the memory.
-  while IFS= read -r line; do mem+="$line"$'\n'; done < "$PROC/meminfo"
+  read_lines "$PROC/meminfo"
+  for line in ${LINES_READ[@]+"${LINES_READ[@]}"}; do mem+="$line"$'\n'; done
   if [[ -r "$PROC/pressure/memory" ]]; then
-    while IFS= read -r line; do psi+="$line"$'\n'; done < "$PROC/pressure/memory"
+    read_lines "$PROC/pressure/memory"
+    for line in ${LINES_READ[@]+"${LINES_READ[@]}"}; do psi+="$line"$'\n'; done
   fi
   say "FIRE: $1: ${AVAIL} KiB available (MemAvailable ${MA} KiB + ${PARKED} KiB parked; panic ${PANIC_KIB}, floor ${FLOOR_KIB} KiB), PSI some avg10 ${PSI_SOME} full avg10 ${PSI_FULL}; SIGKILL the container ($CONTAINER_NAME, init pid $INIT_PID)"
   if kill -9 "$INIT_PID" 2>/dev/null; then
@@ -208,7 +230,7 @@ fire() { # fire <reason>
   exit 0
 }
 
-say "watching $CONTAINER_NAME (init pid $INIT_PID) every ${INTERVAL} s: fire under ${MEMGUARD_PANIC_GIB:-2} GiB at once, or under ${MEMGUARD_FLOOR_GIB:-3.5} GiB or at PSI full avg10 >= ${MEMGUARD_PSI_FULL:-25} for ${HOLD} s; samples in $SAMPLES"
+say "watching $CONTAINER_NAME (init pid $INIT_PID) every ${INTERVAL} s: fire under ${MEMGUARD_PANIC_GIB:-2} GiB at once, under ${MEMGUARD_FLOOR_GIB:-3.5} GiB for ${HOLD} s, or at PSI full avg10 >= ${MEMGUARD_PSI_FULL:-25} for ${PSI_HOLD} s; samples in $SAMPLES"
 floor_since=''; psi_since=''; next_sample=0; TEMP_C=-; FANS=-; PARKED=0
 while [[ -e "$PROC/$INIT_PID" ]]; do
   # SECONDS follows the wall clock: a step back (an NTP correction) must not hold the samples or a hold for its size.
@@ -220,8 +242,9 @@ while [[ -e "$PROC/$INIT_PID" ]]; do
   if (( MA < 0 )); then
     AVAIL=-1
   else
-    # The parked pages only add, so they are counted when MemAvailable alone is near the floor or a sample is due.
-    if (( MA < FAST_KIB || SECONDS >= next_sample )); then read_parked; fi
+    # The parked pages only add, so they are counted when MemAvailable alone is within 1 GiB of the floor or a sample is
+    # due (above that, available is over the floor whatever they hold).
+    if (( MA < ZONES_KIB || SECONDS >= next_sample )); then read_parked; fi
     AVAIL=$(( MA + PARKED ))
     (( MT <= 0 || AVAIL <= MT )) || AVAIL=$MT
     # A sample stands for the interval before it, so a hold of one interval fires on the first sample under.
@@ -230,7 +253,7 @@ while [[ -e "$PROC/$INIT_PID" ]]; do
     if (( AVAIL < PANIC_KIB )); then fire "available under MEMGUARD_PANIC_GIB=${MEMGUARD_PANIC_GIB:-2}"
     elif [[ -n "$floor_since" ]] && (( SECONDS - floor_since >= HOLD )); then
       fire "available under MEMGUARD_FLOOR_GIB=${MEMGUARD_FLOOR_GIB:-3.5} for $(( SECONDS - floor_since )) s"
-    elif [[ -n "$psi_since" ]] && (( SECONDS - psi_since >= HOLD )); then
+    elif [[ -n "$psi_since" ]] && (( SECONDS - psi_since >= PSI_HOLD )); then
       fire "PSI memory full avg10 at or over MEMGUARD_PSI_FULL=${MEMGUARD_PSI_FULL:-25} for $(( SECONDS - psi_since )) s"
     fi
   fi

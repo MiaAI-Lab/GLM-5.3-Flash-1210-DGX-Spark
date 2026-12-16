@@ -383,9 +383,9 @@ CPUSET="${CPUSET:-}"
 # kernel's reclaim path can stop answering ssh long before the OOM killer picks a victim. 0 turns the guard off.
 # TP=1 (scripts/memguard.sh): a loop of bash builtins only, so it still runs while the box thrashes. Every
 # MEMGUARD_INTERVAL_S it counts available memory as the engine does (MemAvailable plus parked per-CPU pages) and reads
-# PSI. Under MEMGUARD_PANIC_GIB once, or under MEMGUARD_FLOOR_GIB or at PSI full avg10 >= MEMGUARD_PSI_FULL (0: no PSI
-# test) for MEMGUARD_HOLD_S, it SIGKILLs the container (a graceful stop can take longer than the box has), then runs
-# ./stop.sh to archive the logs. It also keeps LOG_DIR/memguard-samples.log (every MEMGUARD_SAMPLE_S, every tick under
+# PSI. Under MEMGUARD_PANIC_GIB once, under MEMGUARD_FLOOR_GIB for MEMGUARD_HOLD_S, or at PSI full avg10 >=
+# MEMGUARD_PSI_FULL (0: no PSI test) for MEMGUARD_PSI_HOLD_S, it SIGKILLs the container (a graceful stop can take longer
+# than the box has), then runs ./stop.sh to archive the logs. It also keeps LOG_DIR/memguard-samples.log (every MEMGUARD_SAMPLE_S, every tick under
 # twice the floor), which survives stop.sh. TP=2: both Sparks sampled, a ./stop.sh under the floor held for the hold.
 MEMGUARD="${MEMGUARD:-1}"
 if [[ "$TP" == 1 ]]; then
@@ -399,6 +399,9 @@ else
 fi
 MEMGUARD_PANIC_GIB="${MEMGUARD_PANIC_GIB:-2}"    # TP=1: one sample under this fires at once
 MEMGUARD_PSI_FULL="${MEMGUARD_PSI_FULL:-25}"     # TP=1: /proc/pressure/memory full avg10, percent (0: off)
+# TP=1: seconds PSI must stay at the mark. Its own hold, longer than the floor's: avg10 moves every 2 s, and one other
+# program in direct reclaim beside an idle engine can lift "full" for a few seconds; 8 s is at least 3 of its updates.
+MEMGUARD_PSI_HOLD_S="${MEMGUARD_PSI_HOLD_S:-8}"
 MEMGUARD_SAMPLE_S="${MEMGUARD_SAMPLE_S:-5}"      # TP=1: memguard-samples.log cadence above twice the floor
 MEMGUARD_SAMPLES_KB="${MEMGUARD_SAMPLES_KB:-8192}"   # memguard-samples.log size before it moves to .1
 

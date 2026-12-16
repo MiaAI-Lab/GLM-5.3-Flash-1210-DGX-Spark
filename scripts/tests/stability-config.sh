@@ -23,10 +23,11 @@ expect() { # expect <name> <want> <got>
   if [[ "$3" == "$2" ]]; then ok "$1"; else no "$1" "got $3, want $2"; fi
 }
 names=(MEMORY_RESERVE_GIB VIDEO_TOKENS MAX_INFLIGHT TF_HEAT_HIGH TF_HEAT_LOW MEMORY_PRESSURE MEMGUARD_PANIC_GIB
-  MEMGUARD_FLOOR_GIB MEMGUARD_HOLD_S MEMGUARD_INTERVAL_S MEMGUARD_PSI_FULL CONTAINER_MEMORY_GIB CONTAINER_MEMORY_HOST_GIB CPUSET)
-expect 'TP=1 defaults' '7|4096|6|90|82|1|2|3.5|2|1|25||5|' "$(cfg TP=1 PARALLEL=4 -- "${names[@]}")"
+  MEMGUARD_FLOOR_GIB MEMGUARD_HOLD_S MEMGUARD_INTERVAL_S MEMGUARD_PSI_FULL MEMGUARD_PSI_HOLD_S CONTAINER_MEMORY_GIB
+  CONTAINER_MEMORY_HOST_GIB CPUSET)
+expect 'TP=1 defaults' '7|4096|6|90|82|1|2|3.5|2|1|25|8||5|' "$(cfg TP=1 PARALLEL=4 -- "${names[@]}")"
 expect 'TP=1 MAX_INFLIGHT follows PARALLEL' '4' "$(cfg TP=1 PARALLEL=2 -- MAX_INFLIGHT)"
-expect 'TP=2 keeps its values' '6.5|16384|0|||0|2|2.5|4|2|25||5|' "$(cfg TP=2 WORKER=user@host PARALLEL=4 -- "${names[@]}")"
+expect 'TP=2 keeps its values' '6.5|16384|0|||0|2|2.5|4|2|25|8||5|' "$(cfg TP=2 WORKER=user@host PARALLEL=4 -- "${names[@]}")"
 expect 'an empty TF_HEAT_HIGH turns the heat wait off' '|82' "$(cfg TP=1 TF_HEAT_HIGH= -- TF_HEAT_HIGH TF_HEAT_LOW)"
 expect 'TENSORFOLD_MEMORY_PRESSURE=off is taken' '0' "$(cfg TP=1 TENSORFOLD_MEMORY_PRESSURE=off -- MEMORY_PRESSURE)"
 expect 'explicit values win' '9|2048|0|85|80' "$(cfg TP=1 MEMORY_RESERVE_GIB=9 VIDEO_TOKENS=2048 MAX_INFLIGHT=0 TF_HEAT_HIGH=85 TF_HEAT_LOW=80 -- MEMORY_RESERVE_GIB VIDEO_TOKENS MAX_INFLIGHT TF_HEAT_HIGH TF_HEAT_LOW)"
@@ -59,6 +60,9 @@ check 'CONTAINER_MEMORY_GIB=lots' refused CONTAINER_MEMORY_GIB=lots
 check 'CPUSET=efficiency' refused CPUSET=efficiency
 check 'MEMGUARD_PSI_FULL over 100' refused MEMGUARD_PSI_FULL=150
 check 'MEMGUARD_PANIC_GIB=low' refused MEMGUARD_PANIC_GIB=low
+check 'MEMGUARD_PSI_HOLD_S=0' refused MEMGUARD_PSI_HOLD_S=0
+check 'MEMGUARD_PSI_HOLD_S=2.5' refused MEMGUARD_PSI_HOLD_S=2.5
+check 'MEMGUARD_PSI_HOLD_S=3' accepted MEMGUARD_PSI_HOLD_S=3
 
 # start.sh's own pieces: the serve flags, the environment and the docker run flags, without running a start.
 fn() { awk -v f="$1" '$0 ~ "^" f "\\(\\) \\{" { on = 1 } on { print } on && /^\}/ { exit }' start.sh; }

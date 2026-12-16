@@ -4,14 +4,24 @@
   after 15-35 minutes (no OOM-killer or thermal line, the old guard silent, ~4 GiB free at the `4.5 GiB` reserve). No
   change to `docker/` or `patches/engine/`: the image tag (`d9244d16f2dc` at the defaults) is unchanged, so no rebuild.
   - `MEMORY_RESERVE_GIB` defaults to `7` at `TP=1` (was `4.5`): room for a burst on unified memory, at ~2.5 GiB of KV
-    pool (`CONTEXT=auto` probes the smaller window; the fit key changes).
+    pool (`CONTEXT=auto` probes the smaller window; the fit key changes). The pool is then about `2.7 GiB` (~420K
+    tokens at most), and the 768K auto start settles at about `330K`-`370K` with `PARALLEL=4`, `KV_SHARE=2` (estimated
+    from the retry's arithmetic, not measured).
+  - `CONTEXT=auto` retries the engine's TooMany refusal (`--parallel N needs X GiB for its other streams' fixed parts
+    ... leaves R GiB`), which the 768K start meets at the `7 GiB` reserve and on which `start.sh` exited silently (a
+    `grep` under `pipefail`): once more at `floor((R - X - PROMPT_CACHE_GIB - 0.25 GiB) / 6963 B x CONTEXT_FIT_MARGIN)`,
+    rounded down to 1024 and kept for the boot in `context-fit.tsv`. The NoStream retry takes the other streams' fixed
+    parts (`CONTEXT_FIT_FIXED_GIB` each) and the cache out before scaling, so its next start does not meet TooMany.
   - The `TP=1` memory guard is now `scripts/memguard.sh`, a loop of bash builtins only, so it still runs while the box
     thrashes: every `MEMGUARD_INTERVAL_S=1` it counts MemAvailable plus parked per-CPU pages (scripts/memavail.sh's
-    rule) and reads PSI; under `MEMGUARD_PANIC_GIB=2` once, or under `MEMGUARD_FLOOR_GIB=3.5` or at PSI `full avg10 >=
-    MEMGUARD_PSI_FULL=25` held `MEMGUARD_HOLD_S=2`, it records why (with `/proc/meminfo` and `/proc/pressure/memory`) in
+    rule) and reads PSI; under `MEMGUARD_PANIC_GIB=2` once, under `MEMGUARD_FLOOR_GIB=3.5` held `MEMGUARD_HOLD_S=2`, or
+    at PSI `full avg10 >= MEMGUARD_PSI_FULL=25` held `MEMGUARD_PSI_HOLD_S=8` (3 or more avg10 updates, so a few
+    seconds of another program's reclaim beside an idle engine do not fire it), it records why (with `/proc/meminfo` and `/proc/pressure/memory`) in
     `memguard.log`, SIGKILLs the container's init (`docker kill` if refused) and runs `./stop.sh` to archive the logs.
     A pidfile (`STATE_DIR/memguard.pid`) keeps one guard; `./start.sh` on a running server now starts it too, and
-    `./stop.sh` ends it. `TP=2` keeps its two-Spark loop and defaults (`2.5` / `4` / `2`).
+    `./stop.sh` ends it. `TP=2` keeps its two-Spark loop and defaults (`2.5` / `4` / `2`). Each `/proc` file is read
+    in one pass (`mapfile`; a line-by-line `read` seeks back after every line, and `/proc/zoneinfo` then regenerates
+    under the zone locks for each), and `/proc/zoneinfo` only every tick within 1 GiB of the floor.
   - `LOG_DIR/memguard-samples.log`: every `MEMGUARD_SAMPLE_S=5` (every tick under twice the floor) the time, available,
     MemAvailable, parked, PSI some/full avg10, the hottest thermal zone and the ACPI fans; kept by `./stop.sh`, moved to
     `.1` past `MEMGUARD_SAMPLES_KB=8192`.
@@ -22,7 +32,8 @@
     (`--max-inflight`, 429 past it), `TF_HEAT_HIGH=90` / `TF_HEAT_LOW=82` (the engine's heat wait before prompt chunks)
     and `MEMORY_PRESSURE=1` (`TENSORFOLD_MEMORY_PRESSURE=1`, the engine's PSI governor). All are in the context-fit key.
   - Tests: `scripts/tests/memguard-guard.sh` (the guard on a planted `/proc` and `/sys`), `scripts/tests/stability-config.sh`
-    (defaults, refusals, flags); `scripts/tests/memguard-detached.sh` covers both guards.
+    (defaults, refusals, flags), `scripts/tests/context-retry.sh` (the retry on planted TooMany and NoStream refusals);
+    `scripts/tests/memguard-detached.sh` covers both guards.
 
 - **2026-12-11 (fix)** -- Engine patch `0096`: TP=2 paired prefill (`pair4096` / `tailPairRa` / `takesTwo`)
   now checks prompt-cache marks across the full paired span `(start, start + ra + rb)` instead of only chunk `a`

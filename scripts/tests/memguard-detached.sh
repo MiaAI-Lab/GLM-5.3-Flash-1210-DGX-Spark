@@ -41,7 +41,7 @@ for tp in 1 2; do
   # stdin, stdout and stderr are pipes here. The TP=1 guard watches this test's shell, through a planted /proc.
   mkdir -p "$tmp/proc/$$"
   fds=$(echo | TP=$tp MEMGUARD=1 DRY_RUN=0 MEMGUARD_INTERVAL_S=1 MEMGUARD_FLOOR_GIB=2.5 MEMGUARD_HOLD_S=4 \
-    MEMGUARD_PANIC_GIB=2 MEMGUARD_PSI_FULL=25 MEMGUARD_SAMPLE_S=5 MEMGUARD_SAMPLES_KB=8192 \
+    MEMGUARD_PANIC_GIB=2 MEMGUARD_PSI_FULL=25 MEMGUARD_PSI_HOLD_S=8 MEMGUARD_SAMPLE_S=5 MEMGUARD_SAMPLES_KB=8192 \
     MEMGUARD_PROC="$tmp/proc" MEMGUARD_SYS="$tmp" MEMGUARD_INIT_PID=$$ \
     RUN_LOG_DIR="$tmp" REPO_ROOT="$tmp" STATE_DIR="$tmp/state" LOG_DIR="$tmp/logs" CONTAINER_NAME=test bash "$tmp/run.sh" 2>&1)
   while IFS= read -r line; do
