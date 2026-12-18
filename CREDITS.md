@@ -43,8 +43,8 @@ fetches TensorFold at commit `81de26f6` (`81de26f649677aa72ae0034d4af6e010cd9470
 - **[Mia's AI Lab](https://huggingface.co/Mia-AiLab)**:
   [GLM-5.3-Flash-EXL3-2.33bpw](https://huggingface.co/Mia-AiLab/GLM-5.3-Flash-EXL3-2.33bpw) (`CYBER=0`, default) and
   [GLM-5.3-Flash-DERISKED-Cyber-EXL3-2.33bpw](https://huggingface.co/Mia-AiLab/GLM-5.3-Flash-DERISKED-Cyber-EXL3-2.33bpw) (`CYBER=1`).
-- **[Inco AI](https://huggingface.co/incoai/GLM-5.3-Flash-DFlash2)**: DFlash2 drafter weights, **CC BY-NC-ND 4.0, for research and
-  evaluation**. Downloaded by the user, never redistributed here.
+- **[Inco AI](https://huggingface.co/incoai/GLM-5.3-Flash-DFlash2)**: DFlash2 drafter weights, **Apache-2.0** (Inco AI relicensed the
+  drafter on 2026-11-10). Downloaded by the user, never redistributed here.
 
 ## Build and runtime
 
