@@ -19,6 +19,44 @@ run() { if [[ "$DRY_RUN" == 1 ]]; then plan "$@"; else "$@"; fi; }
 is_number() { [[ "$1" =~ ^[0-9]+([.][0-9]+)?$ ]]; }
 at_least() { python3 -c 'import sys; sys.exit(0 if float(sys.argv[1]) >= float(sys.argv[2]) else 1)' "$1" "$2"; }
 
+# TF_HEAT_HIGH set to a temperature (not empty, not 0): the engine's heat wait is on.
+heat_on() { [[ -n "$TF_HEAT_HIGH" && ! "$TF_HEAT_HIGH" =~ ^0+([.]0*)?$ ]]; }
+# CONTAINER_MEMORY_GIB as --memory's GiB: nothing when empty; auto is MemTotal less CONTAINER_MEMORY_HOST_GIB, whole
+# GiB (fails when MemTotal cannot be read or nothing is left).
+container_memory_gib() {
+  local gib
+  case "$CONTAINER_MEMORY_GIB" in
+    '') return 0 ;;
+    auto)
+      gib=$(awk -v host="$CONTAINER_MEMORY_HOST_GIB" '$1 == "MemTotal:" { printf "%d\n", $2 / 1048576 - host }' /proc/meminfo 2>/dev/null) || return 1
+      [[ "$gib" =~ ^[1-9][0-9]*$ ]] || return 1
+      printf '%s\n' "$gib" ;;
+    *) printf '%s\n' "$CONTAINER_MEMORY_GIB" ;;
+  esac
+}
+
+# The memory guard in STATE_DIR/memguard.pid when it still runs: its pid, else a failure. A pid since taken by another
+# program does not count (scripts/memguard.sh, or start.sh's own subshell for the TP=2 guard).
+memguard_pid() {
+  local pid cmd
+  read -r pid _ 2>/dev/null < "$STATE_DIR/memguard.pid" || return 1
+  { [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null; } || return 1
+  if [[ -r "/proc/$pid/cmdline" ]]; then
+    cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null) || cmd=''
+    [[ "$cmd" == *memguard.sh* || "$cmd" == *start.sh* ]] || return 1
+  fi
+  printf '%s\n' "$pid"
+}
+# Ends the recorded guard (stop.sh: the container is going, and a guard watching it must not fire on its way down).
+stop_memguard() {
+  local pid i
+  if pid=$(memguard_pid); then
+    kill "$pid" 2>/dev/null || true
+    for (( i = 0; i < 20; i++ )); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+  fi
+  rm -f -- "$STATE_DIR/memguard.pid"
+}
+
 # The two Sparks: ssh, the link, the image and the worker's weights.
 # shellcheck source=scripts/nodes.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/nodes.sh"
@@ -69,9 +107,26 @@ validate_config() {
   [[ "$ROCE" =~ ^(on|off)$ ]] || fail E_CONFIG 'ROCE must be on or off (TF_ROCE).'
   [[ "$MEMGUARD" =~ ^[01]$ ]] || fail E_CONFIG 'MEMGUARD must be 0 or 1.'
   is_number "$MEMGUARD_FLOOR_GIB" || fail E_CONFIG 'MEMGUARD_FLOOR_GIB must be a number of GiB.'
-  for key in MEMGUARD_HOLD_S MEMGUARD_INTERVAL_S; do
+  is_number "$MEMGUARD_PANIC_GIB" || fail E_CONFIG 'MEMGUARD_PANIC_GIB must be a number of GiB.'
+  { is_number "$MEMGUARD_PSI_FULL" && at_least 100 "$MEMGUARD_PSI_FULL"; } || fail E_CONFIG 'MEMGUARD_PSI_FULL must be a percent, 0 (off) to 100.'
+  for key in MEMGUARD_HOLD_S MEMGUARD_PSI_HOLD_S MEMGUARD_INTERVAL_S MEMGUARD_SAMPLE_S MEMGUARD_SAMPLES_KB; do
     [[ "${!key}" =~ ^[1-9][0-9]*$ ]] || fail E_CONFIG "$key must be a positive integer."
   done
+  { [[ "$VIDEO_TOKENS" =~ ^[1-9][0-9]*$ ]] && (( VIDEO_TOKENS >= 64 && VIDEO_TOKENS <= 262144 )); } \
+    || fail E_CONFIG 'VIDEO_TOKENS must be 64-262144 (--vision-video-tokens).'
+  { [[ "$MAX_INFLIGHT" =~ ^[0-9]+$ ]] && (( MAX_INFLIGHT <= 128 )); } || fail E_CONFIG 'MAX_INFLIGHT must be 0 (no cap) to 128 (--max-inflight).'
+  for key in TF_HEAT_HIGH TF_HEAT_LOW; do
+    [[ -z "${!key}" ]] || is_number "${!key}" || fail E_CONFIG "$key must be empty or 0 (off), or degrees C."
+  done
+  if heat_on; then
+    { [[ -n "$TF_HEAT_LOW" && ! "$TF_HEAT_LOW" =~ ^0+([.]0*)?$ ]] && at_least "$TF_HEAT_HIGH" "$TF_HEAT_LOW"; } \
+      || fail E_CONFIG 'TF_HEAT_HIGH needs TF_HEAT_LOW (degrees C, at or under TF_HEAT_HIGH): the engine takes both or neither.'
+  fi
+  [[ "$MEMORY_PRESSURE" =~ ^[01]$ ]] || fail E_CONFIG 'MEMORY_PRESSURE must be 0 or 1 (TENSORFOLD_MEMORY_PRESSURE).'
+  [[ -z "$CONTAINER_MEMORY_GIB" || "$CONTAINER_MEMORY_GIB" == auto ]] || { is_number "$CONTAINER_MEMORY_GIB" && ! at_least 0 "$CONTAINER_MEMORY_GIB"; } \
+    || fail E_CONFIG 'CONTAINER_MEMORY_GIB must be empty (no limit), auto or a number of GiB.'
+  is_number "$CONTAINER_MEMORY_HOST_GIB" || fail E_CONFIG 'CONTAINER_MEMORY_HOST_GIB must be a number of GiB.'
+  [[ -z "$CPUSET" || "$CPUSET" =~ ^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$ ]] || fail E_CONFIG 'CPUSET must be empty or a CPU list such as 0-9 or 0,2,4-7 (--cpuset-cpus).'
   [[ "$WORKER_WEIGHTS" =~ ^(rsync|nfs|check)$ ]] || fail E_CONFIG 'WORKER_WEIGHTS must be rsync, nfs or check.'
   [[ -z "$PROMPT_CACHE_GIB" ]] || is_number "$PROMPT_CACHE_GIB" || fail E_CONFIG 'PROMPT_CACHE_GIB must be empty or a number of GiB (0: none).'
   [[ "$CACHE_FIRST" =~ ^[01]$ ]] || fail E_CONFIG 'CACHE_FIRST must be 0 or 1.'
