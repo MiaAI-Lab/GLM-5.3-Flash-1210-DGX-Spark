@@ -94,7 +94,7 @@ All benchmarks below were measured via **sparkDash** on `GLM-5.3-Flash-EXL3-2.5b
 - Docker with NVIDIA Container Toolkit + BuildKit
 - Standard host tools: `curl`, `python3`, `flock`, `tar`, `gzip`, `sha256sum`, `nvidia-smi`, `awk` (and `hf` if using `MODEL_SOURCE=download`)
 - **Disk:** ~40 GiB for the Docker image, ~105–115 GiB for the checkpoint, ~10 GiB for DFlash2
-- **Drafter note:** `incoai/GLM-5.3-Flash-DFlash2` is CC BY-NC-ND 4.0 (non-commercial). For commercial use set `DRAFTER=mtp` or `DRAFTER=none`.
+- **Drafter note:** `incoai/GLM-5.3-Flash-DFlash2` is Apache-2.0 at the pinned revision (Inco AI relicensed it on 2026-11-10). `DRAFTER=mtp` or `DRAFTER=none` serves without it.
 
 ## Memory, Context & Concurrency (`TP=1` vs `TP=2`)
 
@@ -167,4 +167,4 @@ Any exported `TF_*` or `TENSORFOLD_*` variable (including `TENSORFOLD_API_KEY`) 
 - Engine: [ashhart/TensorFold](https://github.com/ashhart/TensorFold)
 - Checkpoints: Mia's AI Lab (from `zai-org/GLM-5.3-Flash`); DFlash2 by `incoai`
 - Full attributions in [CREDITS.md](CREDITS.md) and [NOTICE.md](NOTICE.md).
-- Recipe code is licensed under [Apache License 2.0](LICENSE). Downloaded model weights keep their own licenses (`GLM-5.3-Flash-DFlash2` is CC BY-NC-ND 4.0).
+- Recipe code is licensed under [Apache License 2.0](LICENSE). Downloaded model weights keep their own licenses (`GLM-5.3-Flash-DFlash2` is Apache-2.0 at the pinned revision).

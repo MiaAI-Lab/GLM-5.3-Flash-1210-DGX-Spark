@@ -525,7 +525,7 @@ prepare_weights() {
     log "Checkpoint: $MODEL_DESC (local, mounted read-only; no download)."
   fi
   if [[ "$DRAFTER" == dflash2 ]]; then
-    log 'DFlash2 drafter weights: CC BY-NC-ND 4.0, non-commercial. DRAFTER=mtp or DRAFTER=none serves without them.'
+    log 'DFlash2 drafter weights: Apache-2.0 (Inco AI relicensed the drafter on 2026-11-10). DRAFTER=mtp or DRAFTER=none serves without them.'
     if drafter_ready; then
       log "DFlash2 is ready: $DFLASH2_DIR"
       if [[ -f "$DFLASH2_DIR/.revision" && "$(cat "$DFLASH2_DIR/.revision")" != "$DFLASH2_REVISION" ]]; then

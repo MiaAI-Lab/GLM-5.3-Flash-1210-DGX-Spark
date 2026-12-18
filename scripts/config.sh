@@ -169,8 +169,8 @@ unset _id _dir _rev
 WORKER_MODEL_DIR="${WORKER_MODEL_DIR:-$MODEL_DIR}"
 # HF_TOKEN from scripts/local.sh or .env reaches the hf CLI only when exported. It is never passed to the ranks.
 [[ -z "${HF_TOKEN:-}" ]] || export HF_TOKEN
-DFLASH2_ID="${DFLASH2_ID:-incoai/GLM-5.3-Flash-DFlash2}"          # CC BY-NC-ND 4.0: non-commercial
-DFLASH2_REVISION="${DFLASH2_REVISION:-bf582e4eacc1810f76656d1811693ff6c6737d2a}"
+DFLASH2_ID="${DFLASH2_ID:-incoai/GLM-5.3-Flash-DFlash2}"          # Apache-2.0 (Inco AI relicensed it on 2026-11-10)
+DFLASH2_REVISION="${DFLASH2_REVISION:-6cc6c481eee930a5139619ed919f78726371adbc}"
 DFLASH2_DIR="${DFLASH2_DIR:-$DATA_DIR/dflash2}"                   # downloaded at the pinned revision when missing
 WORKER_DFLASH2_DIR="${WORKER_DFLASH2_DIR:-$DFLASH2_DIR}"          # the worker's copy (same path by default)
 # A mixed-width EXL3 quant names avg_bits, not bits; the stock GLM check wants quantization_config.bits == 4.

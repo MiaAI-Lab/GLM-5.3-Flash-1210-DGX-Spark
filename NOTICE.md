@@ -101,7 +101,7 @@ Copyright (c) 2025 Turboderp. It contains no ExLlamaV3 code.
 | What | Licence | Note |
 |---|---|---|
 | GLM-5.3-Flash EXL3 checkpoints (`2.33bpw` / `DERISKED-Cyber`), Mia's AI Lab, from Z.ai's GLM-5.3-Flash | Apache-2.0 for the quantization; Z.ai's MIT for the base model | Not in this repository |
-| **DFlash2 drafter weights, Inco AI** | **CC BY-NC-ND 4.0** | **Research and evaluation only; commercial use needs a licence from Inco AI. Not redistributed here** |
+| **DFlash2 drafter weights, Inco AI** | **Apache-2.0** | **Relicensed by Inco AI on 2026-11-10, from pinned revision 6cc6c481. Not redistributed here** |
 | xgrammar v0.2.8 | Apache-2.0 | Fetched and built into the image |
 | libjpeg-turbo 3.1.4.1 | Its own BSD-style and zlib terms | Fetched and built into the image |
 | libwebp 1.6.0 | BSD-3-Clause | Fetched and built into the image |
